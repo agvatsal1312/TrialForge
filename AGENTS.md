@@ -37,16 +37,24 @@ The guide's Section 1.2, **Background**, explains that clinical data teams trans
 
 ### 2.2 Deliverable groups from the guide
 
-Section 2.2 groups the work as follows:
+The main brief slide frames the goal as:
 
-| Group | Deliverables | Related library content |
-|---|---|---|
-| Build | eCRF; Collation List for each study; DTA | eCRF Specification; Data Transfer Agreement |
-| Verify | Edit checks; DMP; data review reports | Edit Check Specification; Data Management Plan; Report List |
-| Standardise | CDASH alignment; SDTM trial design and metadata | CDASH Metadata; SDTM Metadata |
-| Connect and control | Ingestion, knowledge graph, comparison, verification, impact analysis, persona views, Ask AI, review, export | All files |
+> “Design and build a prototype with state-of-the-art & user-friendly UI that connects study intent to Clinical deliverables and CDISC standards through Digital Data Flow.”
 
-The detailed guide's Section 8 lists the outputs and their purpose. TrialForge should therefore treat the following as **eight study artifacts**:
+It summarises **7 deliverables** (Specifications, Transfer Agreements, Data Management Plan, Reports List, Metadata, State-of-the-Art User Interface & Protocol-to-artifact lineage), **2 sources** (Digital Protocol and Global Library Artifacts), **5 team personas**, and **4 outcomes** (Build, Verify, Standardize, Connect).
+
+The detailed guide's Section 2.2 groups the work with requirement IDs as follows:
+
+| Group | Deliverables | Requirements | Related library content |
+|---|---|---|---|
+| Build | eCRF; Collation List for each study; DTA | R3, R3a, R5, R5a | eCRF Specification; Data Transfer Agreement |
+| Verify | Edit checks; DMP; data review reports | R6–R8a | Edit Check Specification; Data Management Plan; Report List |
+| Standardise | CDASH alignment; SDTM trial design and metadata | R5, R9 | CDASH Metadata; SDTM Metadata |
+| Connect and control | Ingestion, knowledge graph, comparison, verification, impact analysis, persona views, Ask AI, review, export | R1, R2, R10–R18 | All files |
+
+*(Requirement identifiers refer to the full NEST 3.0 Problem Statement.)*
+
+The detailed guide's Section 8 breaks out the Collation List separately alongside the seven library-backed specifications. TrialForge should therefore treat the following as **eight study artifacts**:
 
 1. eCRF specification
 2. Collation List
@@ -58,6 +66,12 @@ The detailed guide's Section 8 lists the outputs and their purpose. TrialForge s
 8. SDTM metadata
 
 The Digital Protocol itself is an input, not one of the eight generated study artifacts.
+
+### 2.3 Additional sample focus areas (Detailed Guide)
+
+- **DTA outputs for human review:** Provide a concise, plain-language summary of each vendor transfer that data managers, vendor managers, and study leads can assess and approve quickly, with full technical detail available on demand.
+- **Protocol-to-artifact lineage:** Enable navigation from any protocol element to every artifact derived from it, and from any artifact back to its protocol source, including change impact.
+- **Use of latest technologies:** Deliver a simplistic, minimalistic, advanced UI with AI-driven automation and a minimal-/no-click reviewer experience.
 
 ## 3. What each artifact means
 
@@ -114,32 +128,35 @@ The outer NEST 3.0 material archive contains the PS-03 main brief, detailed part
 
 ### 4.1 Digital protocols
 
-Each study is provided as a human-readable ICH M11 Word protocol and a machine-readable CDISC USDM v4 JSON protocol with corresponding content. Studies supplied:
+Each study is provided as a human-readable ICH M11 Word protocol (`[Study ID]_Protocol_V1.0_ICH-M11.docx`) and a machine-readable CDISC USDM v4 JSON protocol (`[Study ID]_USDM_v4_Protocol_V1.0.json`) with corresponding content. Verified inventory (all seven files contain `112` `narrativeContentItems`, `2` `estimands`, and `1` `scheduleTimelines` entry):
 
-- BRCA-304 — Protocol V1.0
-- CARD-501 — Protocol V1.0 and Protocol V2.0 Amendment 1
-- DIAB-401 — Protocol V1.0
-- MAL-203 — Protocol V1.0
-- PROS-302 — Protocol V1.0
-- SMA-201 — Protocol V1.0
+| Study / Version | Encounters | Timings | Activities | Biomedical Concepts | Eligibility Criteria | Conditions | Arms | Amendments |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| BRCA-304 V1.0 | 16 | 15 | 34 | 28 | 23 | 5 | 2 | 0 |
+| CARD-501 V1.0 | 13 | 11 | 34 | 31 | 20 | 4 | 2 | 0 |
+| CARD-501 V2.0 (Amendment 1) | 14 | 12 | 35 | 32 | 20 | 6 | 2 | 1 |
+| DIAB-401 V1.0 | 12 | 11 | 37 | 38 | 18 | 3 | 3 | 0 |
+| MAL-203 V1.0 | 13 | 11 | 28 | 24 | 17 | 5 | 2 | 0 |
+| PROS-302 V1.0 | 12 | 8 | 36 | 36 | 25 | 4 | 2 | 0 |
+| SMA-201 V1.0 | 15 | 14 | 29 | 32 | 17 | 3 | 1 | 0 |
 
-CARD-501 V1 and V2 are specifically supplied for amendment comparison. The guide states that trials, products, sponsor details and data are illustrative samples created for this challenge.
+CARD-501 V1 and V2 are specifically supplied for amendment comparison. In V2.0 (`AMD-01`), Amendment 1 adds Visit 2A (Week 1, Day 8 ± 2 days) for early potassium/creatinine/vital-signs/hypotension checks before first up-titration, tightens `EX-07` eGFR threshold from `< 20` to `< 25 mL/min/1.73 m²`, adds KCCQ-12 at Month 4, removes a low-value ECG, and increases target primary events/sample size. The guide states that trials, products, sponsor details and data are illustrative samples created for this challenge.
 
-### 4.2 Global Library workbooks
+### 4.2 Global Library workbooks and Dataset-JSON files
 
-The library release is identified in the guide as **Mock Clinical Standards Library, Version 1.1, 16 December 2026**.
+The library release is identified in the guide as **Mock Clinical Standards Library, Version 1.1, 16 December 2026**. In the supplied archive (`Library/Library/`), **every Excel workbook also has a CDISC Dataset-JSON v1.1.0 `.json` counterpart** (`originator: Novartis CDAM - Mock Clinical Standards Library`):
 
-| Workbook | Main content | Related output |
-|---|---|---|
-| Library_eCRF_Specification.xlsx | Forms, fields, codelists | eCRF and Collation List |
-| Library_CDASH_Metadata.xlsx | CDASH question text, variables and SDTM targets | CDASH alignment |
-| Library_Edit_Check_Specification.xlsx | Plain-language edit checks | Edit checks |
-| Library_Data_Management_Plan.xlsx | Manual reviews, KRIs, QTLs, critical-to-quality data, medical alert limits | DMP |
-| Library_Report_List.xlsx | Review reports and listings | Data review reports |
-| Library_Data_Transfer_Agreement.xlsx | Ten vendor transfer templates, tests, variables, reconciliation and unit conversions | DTA |
-| Library_SDTM_Metadata.xlsx | SDTM datasets, variables, value-level metadata and codelists | SDTM metadata |
+| Base name | `.xlsx` sheets | Dataset-JSON `records` | `cols` | Related output |
+|---|---|---:|---:|---|
+| `Library_eCRF_Specification` | `README`, `Forms`, `Fields`, `Codelists` | 1,700 | 28 | eCRF and Collation List |
+| `Library_CDASH_Metadata` | `README`, `Form_Templates` | 896 | 9 | CDASH alignment |
+| `Library_Edit_Check_Specification` | `README`, `EditChecks` | 894 | 11 | Edit checks |
+| `Library_Data_Management_Plan` | `README`, `DMP_Items` | 578 | 16 | DMP |
+| `Library_Report_List` | `README`, `ReviewReports` | 491 | 10 | Data review reports |
+| `Library_Data_Transfer_Agreement` | `README`, `1_Study_Selection`, `2_DTA_Data_Type`, `3_Biomedical_Concepts`, `5_Visit_Timepoint_Map`, `6_Transfer_Requirements`, `6a_Transfer_Variables`, `6b_Reconciliation`, `6c_Unit_Conversions` | 1,066 | 40 | DTA |
+| `Library_SDTM_Metadata` | `README`, `Datasets`, `Variables`, `Codelists` | 1,498 | 28 | SDTM metadata |
 
-Each workbook begins with a README sheet describing its sheets, columns and placeholders. Each row carries a LibraryLevel. Global content applies across studies; therapeutic-area content applies only to studies in that area.
+Each workbook begins with a README sheet describing its sheets, columns and placeholders. Each row carries a LibraryLevel. Global content applies across studies; therapeutic-area content applies only to studies in that area. Manual data review items are held in `DMP_Items` (`Type = Manual Review`).
 
 **Known library gaps:** the guide explicitly says the library does not contain visit schedules, study-specific checks or study-specific limits. Do not assume a library match exists for these.
 
@@ -294,13 +311,13 @@ Agents must inspect actual supplied JSON before assuming every study populates e
 
 ## 8. Reuse, modification and new content
 
-Section 9.1 requires every derived component to be classified as:
+Section 9.1 requires every derived component to be classified as `(R5, R5a)`:
 
 - **Reused:** library content is used without change.
 - **Reused with modification:** library content is used with study-specific changes.
 - **New:** no suitable library content exists and new content is created.
 
-Each classification requires a **match score** and a **documented rationale**. The guide says all classifications are subject to expert review and that each acceptance, rejection or reclassification must be recorded.
+Each classification requires a **match score** and a **documented rationale**. The guide says all classifications are subject to expert review and that each acceptance, rejection or reclassification must be recorded `(R15)`.
 
 For every derived component, retain enough provenance to explain:
 - what protocol element(s) justify it;
@@ -334,7 +351,7 @@ Do not fabricate CDISC compliance. Where the team cannot confidently determine a
 
 ## 9. Protocol amendment and hypothetical impact analysis
 
-### 9.1 Required CARD-501 comparison
+### 9.1 Required CARD-501 comparison (R10)
 
 The guide's Section 10 says:
 
@@ -352,7 +369,7 @@ The comparison should:
 
 Do not merely compare document text. Use the USDM JSON as structured input and the ICH M11 document/Amendment Details as a human-readable verification source. Clearly report uncertain matches.
 
-### 9.2 Hypothetical change scenario
+### 9.2 Hypothetical change scenario (R12)
 
 The guide requires an impact assessment for a change not present in the supplied protocols, with examples including:
 - a wider visit window; or
@@ -382,7 +399,7 @@ A useful lineage model should support both directions:
 
 Review must be human-centred. Users should be able to inspect, accept, reject or reclassify AI-generated/reused content, and those decisions should be recorded. Present a plain-language summary first, with technical detail available when needed. Avoid making users understand USDM internals just to review an output.
 
-Personas suggested by the guide include data managers, vendor managers and study leads. Persona views should be considered as a way to prioritise information, not as a reason to create unnecessary separate applications.
+The main brief names **five team personas**: **Clinical Data Manager**, **Clinical and Medical Experts**, **Central Monitor**, **Statistician**, and **Trial Leads** (and Detailed Guide Section 2.3 also highlights **Vendor Managers** for DTA review). Persona views should be considered as a way to prioritise information, not as a reason to create unnecessary separate applications.
 
 ## 11. Current TrialForge product decisions
 
@@ -448,6 +465,7 @@ No final framework, database, orchestration library, model provider, deployment 
 8. **Human accountability.** The guide states: “Human reviewers remain accountable to consume any outcomes generated by AI.”
 9. **Ethical AI.** Follow the guide's ground rule that AI use must be subject to ethical practice or regulations for AI in clinical trials.
 10. **Configurable parameters.** The guide says: “File names, filters and thresholds should be held in configuration rather than in code.”
+11. **Originality and public standards.** Do not reuse solutions previously presented in conferences, journals or industry forums. Outcomes must align with public standards: ICH M11, USDM, CDASH, SDTM and CDISC Controlled Terminology.
 
 ## 13. Suggested end-to-end user journey
 
@@ -533,7 +551,25 @@ Primary source for the challenge requirements:
   - Section 12: Ground rules
   - Appendix A: Minimal outcomes considerations
 - The supplied PS-03 main brief: **AI-Powered Study Build from Digital Protocol to CRF and SDTM**.
-- Supplied nested PS-03 archive: protocols, library workbooks, Collation List examples and organiser-only traceability workbook.
+- Supplied nested PS-03 archive: protocols, library workbooks and Dataset-JSON v1.1.0 counterparts, Collation List examples and organiser-only traceability workbook.
+
+### 17.1 Appendix A minimal-outcome examples (Detailed Guide)
+
+Values in Appendix A illustrate minimal fields expected in outputs (taken from `DIAB-401` unless noted):
+- **eCRF field (A.1):** `LBC.LBFAST` (*Reused*, `ACT-17`, `LB.LBFAST`, codelist `NY`) vs `DTSQ.DTSQ01` (*New*, `ACT-28`, `QS.QSORRES`, integer).
+- **Collation List extract (A.2, `MAL-203`):** `MSMR` (`ACT-13`), `WHOC` (`ACT-15`), `AE` (`ACT-24`, `LOGS = X`).
+- **Edit check (A.3):** `STUDY-EC-001` (`SV / visit date`, Visit window: `Day 183 ± 5 days from Day 1`, `ENC-07`, test cases `Pass: Day 180; Fail: Day 190`).
+- **DTA reviewer view (A.4):** Plain-language table for `DTA-LAB` (weekly cumulative CSV, tests, visits) highlighting C-peptide missing a library test code.
+- **Lineage record (A.5):** `LBC.LBFAST` (`ACT-17, BC-11`, Sec 8.3, `LBC 1.0`, Unchanged) and `KRI-CMT-001` (`EP-01`, Sec 3.1, `KRI-CMT-001 1.0`, Affected if EP-01 timing changes).
+
+### 17.2 Hackathon milestones (public NEST 3.0 event page)
+
+- **Stage 01 · Ideate (15 Dec 2026 – 24 Jan 2027; extended to 31 Jan 2027 for registered teams):** Submit a **5-slide abstract deck (PDF/PPTX)** covering approach & methodology, model choice & setup, model training & evaluation, results & visualisations, and challenges & next steps.
+- **Top 150 announced:** By 15 Feb 2027.
+- **Stage 02 · Build (15 Feb – 14 Mar 2027):** Working prototype + short demo video, **3 scored attempts** (private scores) plus an independent functional check required before expert scoring; mandatory faculty mentor (max team size 5 including mentor).
+- **Finalists announced:** 29 Mar 2027 (Top 9–15 teams).
+- **Stage 03 · Refine (5–18 Apr 2027):** Mentorship and pitch prep.
+- **Stage 04 · Showcase (19–20 May 2027):** Live Grand Finale pitch at Novartis Hyderabad.
 
 Relevant public standards referenced by the guide:
 - CDISC CDASH: https://www.cdisc.org/standards/foundational/cdash
