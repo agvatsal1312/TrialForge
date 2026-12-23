@@ -8,6 +8,7 @@
 ```text
 ┌──────────────────────────────────────────────────────────────────────────────┐
 │ TrialForge       Search studies, artifacts, protocol elements...    Help  ○  │
+│ View as: [Clinical Data Manager ▾]                                           │
 ├──────────────────┬───────────────────────────────────────────────────────────┤
 │ OVERVIEW         │ Page title                                  Primary action│
 │  Dashboard       │ Breadcrumb / study context                               │
@@ -15,7 +16,8 @@
 │ WORKSPACE        │ Main content                                              │
 │  Studies         │                                                           │
 │  Global Library  │                                                           │
-│  Comparisons     │                                                           │
+│  Comparisons     │
+│  Review          │                                                           │
 │                  │                                                           │
 │                  │                                                           │
 │                  │                                                           │
@@ -65,9 +67,9 @@ Interactions:
 ```text
 ┌──────────────────────────────────────────────────────────────────────────────┐
 │ Studies / CARD-501                                      [Compare versions ▾] │
-│ CARD-501  •  Oncology  •  Protocol V2.0 Amendment 1             [Study menu] │
+│ CARD-501  •  Cardiovascular  •  Protocol V2.0 Amendment 1       [Study menu] │
 ├──────────────────────────────────────────────────────────────────────────────┤
-│ Overview   Protocol   Study Build   Knowledge Graph   Traceability           │
+│ Overview   Protocol   Study Build   Lineage [Graph | Table]                  │
 │ Change Impact   Review   Ask AI                                             │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ STUDY READINESS                                                              │
@@ -117,6 +119,7 @@ Interactions:
 Interactions:
 - Select section, visit, activity, endpoint or criterion to inspect details.
 - Toggle human-readable protocol and structured USDM representation.
+- For coded USDM elements, show code together with its decode/name and relevant `extensionAttributes`; do not display a code alone as descriptive content.
 - View lineage for the selected element.
 - Do not invent missing visit timing; display unavailable/unspecified explicitly.
 
@@ -161,15 +164,16 @@ Interactions:
 │ [All 42] [New 8] [Modified 12] [Reused 22] [Needs attention 3]               │
 ├──────────────────────────────────────────────────────┬───────────────────────┤
 │ FORM / FIELD TABLE                                   │ COMPONENT DETAILS    │
-│ Form      Field       Type      SDTM       Status    │ Field: VITALS.TEMP    │
-│ VITALS    TEMP        Num       VSORRES    New       │                      │
-│ VITALS    SYSBP       Num       VSORRES    Reused    │ Classification: New  │
-│ DEMOG     BRTHDTC     Date      BRTHDTC    Modified  │ Match score: —       │
+│ Form      Field       Type      SDTM       Status    │ Field: VS.TEMP        │
+│ VS        TEMP        Num       VSORRES    Reused    │                      │
+│ VS        SYSBP       Num       VSORRES    Reused    │ Classification: Reused│
+│ DM        BRTHDAT     Date      BRTHDTC    Reused    │ Match score: —       │
 │ ...                                                  │ Rationale            │
 │                                                      │ Protocol source      │
-│                                                      │ Library candidates   │
+│                                                      │ Global Library candidate: Yes / No │
 │                                                      │ Dependencies         │
 │                                                      │ Validation results   │
+│ Edit Check test cases (generated; separate from source library rule rows)   │
 │                                                      │                      │
 │                                                      │ [Accept] [Reject]    │
 │                                                      │ [Edit] [Reclassify]  │
@@ -184,11 +188,11 @@ Interactions:
 - Reviewer decisions are recorded at the supported component/section level.
 - Export includes the reviewable specification; do not imply it deploys to an EDC.
 
-## 7. Knowledge Graph and Traceability
+## 7. Lineage — Graph and Table
 
 ```text
 ┌──────────────────────────────────────────────────────────────────────────────┐
-│ CARD-501 / Knowledge Graph                         [Search nodes...] [Filters]│
+│ CARD-501 / Lineage                    [Graph | Table] [Search nodes...]      │
 ├──────────────────────────────────────────────────────┬───────────────────────┤
 │                                                      │ SELECTED NODE        │
 │       [Protocol activity] ──scheduled at── [Visit]   │ Visit: Week 4        │
@@ -221,13 +225,13 @@ Interactions:
 │ Compare protocol versions                                                    │
 │ [V1.0 ▾]  →  [V2.0 Amendment 1 ▾]                      [Run comparison]      │
 ├──────────────────────────────────────────────────────────────────────────────┤
-│ [Added 12] [Removed 3] [Modified 8] [Unchanged 96]                           │
+│ [Added —] [Removed —] [Modified —] [Unchanged —] (computed semantic diff)   │
 ├───────────────────────────────────────┬──────────────────────────────────────┤
 │ PROTOCOL CHANGES                      │ DOWNSTREAM IMPACT                    │
-│ Modified: Visit window                │ eCRF: 2 components                   │
-│ Added: Assessment activity            │ Collation: 1 visit mapping           │
-│ Removed: Old endpoint timing          │ Edit checks: 3 rules                 │
-│                                       │ DMP: 1 review item                   │
+│ Removed: ACT-13                       │ eCRF: [computed] components          │
+│ Added: Visit 2A / ENC-02A and ACT-35  │ Collation: [computed] mappings      │
+│ Modified: EP-11; EX-07 threshold;     │ Edit checks: [computed] rules       │
+│ target-event increase                │ DMP: [computed] review items         │
 │ Evidence / amendment details          │ SDTM: 1 metadata component           │
 ├───────────────────────────────────────┴──────────────────────────────────────┤
 │ [Preview regenerated drafts] [Regenerate selected]                           │
@@ -296,7 +300,10 @@ Interactions:
 ┌──────────────────────────────────────────────────────────────────────────────┐
 │ Data Transfer Agreement / Reviewer summary                     [Full detail] │
 ├──────────────────────────────────────────────────────────────────────────────┤
+│ Template ID: [template identifier]                                          │
 │ Vendor / transfer type / frequency / format                                 │
+│ Unresolved placeholders: [list / count]                                     │
+│ Missing test code: [prompt reviewer to confirm or supply code]               │
 │ Tests and concepts included                                                  │
 │ Visits and timepoints                                                       │
 │ Unit conversions / reconciliation                                            │
@@ -319,7 +326,7 @@ Interactions:
 │ [Shared components] [Differences] [Library reuse] [New content]              │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ Component        DIAB-401                  CARD-501                           │
-│ Form             DEMOG (reused)            DEMOG (reused)                    │
+│ Form             DM (reused)               DM (reused)                       │
 │ Visit schedule   Study-specific           Study-specific                    │
 │ Endpoint         HbA1c                     Cardiovascular event              │
 │ Edit check       ...                       ...                               │
@@ -335,6 +342,8 @@ Comparison must explain differences rather than treating all differences as defe
 │ Global Library                                  [Search library...]          │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ [eCRF] [CDASH] [Edit Checks] [DMP] [DTA] [Reports] [SDTM]                   │
+│ Protocol therapeutic area → configurable one-or-more LibraryLevel mappings;  │
+│ Global fallback applies. Do not assume exact string matching.                │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ Item ID      Name / Description         LibraryLevel   Used by studies       │
 │ ...          ...                        Global         ...                   │

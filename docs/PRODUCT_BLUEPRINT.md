@@ -106,7 +106,7 @@ The user should be able to enter at different points (e.g. directly inspect an a
 
 ### 6.5 Study Build
 **Purpose:** manage the eight outputs as one coordinated build.
-- Eight artifact rows/cards with status: Not started, Generating, Draft, Needs review, Approved, Blocked, Failed.
+- Eight artifact rows/cards show separate `build_status` (Not started, Generating, Draft, Failed, Superseded) and `review_status` (Pending, Needs review, Changes requested, Approved, Blocked) indicators, as defined in §8.
 - Show dependency/readiness indicators, last generated version and issue count.
 - Actions: generate all, generate selected, regenerate affected, open artifact.
 - Generation must be repeatable and preserve prior reviewed versions.
@@ -124,20 +124,14 @@ The user should be able to enter at different points (e.g. directly inspect an a
 - Export action for the artifact.
 - Maintain a clear distinction between source library rows and study-specific derived rows.
 
-### 6.7 Knowledge Graph
-**Purpose:** explore connected study concepts.
-- Graph centred on selected protocol element, artifact or library component.
-- Node types may include protocol section/element, visit, activity, endpoint, library item, artifact, form, field, check, report and SDTM metadata.
+### 6.7 Lineage
+**Purpose:** explore connected study concepts and answer “Where did this come from?” and “What depends on this?” through one workspace with **Graph | Table** views.
+- **Graph view:** centre on a selected protocol element, artifact or library component. Node types may include protocol section/element, visit, activity, endpoint, library item, artifact, form, field, check, report and SDTM metadata.
 - Edge labels describe actual relationships (derived from, scheduled at, maps to, validates, depends on, reused from).
-- Filters and search; selecting a node opens its detail/lineage.
-- Graph is a navigational and explanatory view, not the sole source of truth.
-
-### 6.8 Traceability
-**Purpose:** answer “Where did this come from?” and “What depends on this?”
-- Search by protocol section/element, artifact, form/field, activity ID or library ID.
-- Two directions: protocol → downstream components; artifact component → protocol and library provenance.
-- Show source identifiers, section labels, version, transformation/classification and review state.
-- Flag missing or ambiguous lineage explicitly.
+- **Table view:** search by protocol section/element, artifact, form/field, activity ID or library ID; show both protocol → downstream components and artifact component → protocol/library provenance.
+- Both views expose source identifiers, section labels, version, transformation/classification and review state.
+- Filters and search apply across views; selecting a node or row opens its detail/evidence.
+- Flag missing or ambiguous lineage explicitly. The graph is navigational and explanatory, not the sole source of truth.
 
 ### 6.9 Change Impact
 **Purpose:** manage amendments and hypothetical changes.
