@@ -32,7 +32,7 @@ It is not an EDC and does not collect participant data. Generated artifacts are 
 | Statistician | Inspect endpoints, SDTM structures, variables, analysis-relevant metadata and consistency |
 | Trial Lead | See study readiness, outstanding decisions, amendment impact and cross-functional status |
 
-Persona views are proposed filters, defaults and summaries. They must not hide important information or create separate sources of truth.
+Persona views are proposed filters, defaults and summaries. They must not hide important information or create separate sources of truth. **Vendor Manager** is also a workflow/reviewer role explicitly used for DTA review in the detailed guide; treat it as a specialist role/filter for transfer review, not as an additional core persona unless later user research justifies expanding the five-persona model.
 
 ## 4. Information architecture
 
@@ -41,14 +41,14 @@ Persona views are proposed filters, defaults and summaries. They must not hide i
 - **Studies** — study catalogue and study creation/import entry point.
 - **Global Library** — browse supplied reusable standards and metadata.
 - **Comparisons** — cross-study comparison and shared/different components.
-- **Settings** — users, roles, configuration and application preferences (scope to be confirmed).
+- **Review** — portfolio-wide review queue; entering from a study pre-filters it to that study.
+- **Settings** — users, roles, configuration and application preferences (scope to be confirmed). Include configurable file names/paths, filters, thresholds, library matching settings and therapeutic-area-to-`LibraryLevel` mappings; do not hard-code these challenge-specific values.
 
 ### Study workspace navigation
 - **Overview** — study identity, protocol versions, readiness, build status, issues and recent activity.
 - **Protocol** — protocol summary, design, arms, epochs, endpoints, eligibility, visits and Schedule of Activities.
 - **Study Build** — eight generated artifacts and their status.
-- **Knowledge Graph** — connected view of protocol, library and artifact relationships.
-- **Traceability** — searchable bidirectional protocol-to-artifact lineage.
+- **Lineage** — one connected protocol/library/artifact relationship explorer with **Graph** and **Table** views. The table provides exact, searchable bidirectional traceability; the graph provides visual exploration.
 - **Change Impact** — version comparison, impact assessment and regeneration.
 - **Review** — consolidated review queue and decision history.
 - **Ask AI** — evidence-grounded natural-language study assistant.
@@ -116,6 +116,8 @@ The user should be able to enter at different points (e.g. directly inspect an a
 **Purpose:** inspect and review a single output.
 - Artifact-specific structured table/editor using the supplied workbook schema where applicable.
 - Each component shows source protocol element, library origin, classification, match score, rationale and validation status.
+- New eCRF forms expose a **Global Library candidate (Yes/No)** flag; candidacy is not automatic promotion.
+- Edit Check details include test cases, visibly distinguished from source library rule rows because the supplied library does not provide those test cases.
 - Filters for New/Modified/Reused, unresolved, warnings and reviewer status.
 - Side panel or expandable details for lineage, dependencies and evidence.
 - Reviewer actions: accept, reject, edit, reclassify, comment.
@@ -163,7 +165,7 @@ The user should be able to enter at different points (e.g. directly inspect an a
 - AI must not silently make approval decisions or modify approved content.
 
 ### 6.12 Global Library and Comparisons
-**Global Library:** browse workbook content by artifact/domain, search, inspect LibraryLevel and relationships, view source metadata. Study-specific derived content must not silently mutate the global library.
+**Global Library:** browse workbook content by artifact/domain, search, inspect LibraryLevel and relationships, view source metadata. Study-specific derived content must not silently mutate the global library. Therapeutic-area names in protocols do not necessarily equal `LibraryLevel` labels; support configurable many-to-many mappings and Global fallback rather than exact string matching.
 **Comparisons:** compare selected studies for shared/different forms, fields, checks, mappings and library reuse. Explain that differences may be appropriate because protocols differ.
 
 ## 7. Artifact set
@@ -182,15 +184,12 @@ The outputs must be connected through stable component IDs and traceability. Art
 
 ## 8. Status and terminology
 
-Proposed status vocabulary:
-- **Not started**
-- **Generating**
-- **Draft**
-- **Needs review**
-- **Approved**
-- **Blocked**
-- **Failed**
-- **Superseded**
+Represent build and review as **orthogonal state fields**, not one mixed status enum.
+
+- `build_status`: **Not started**, **Generating**, **Draft**, **Failed**, **Superseded**.
+- `review_status`: **Pending**, **Needs review**, **Changes requested**, **Approved**, **Blocked**.
+
+A generated draft can be awaiting review; a failed build can have no review state yet. Define valid transitions and whether review is tracked per row, section or artifact in the feature specification.
 
 Do not conflate:
 - generation status with review status;
@@ -226,17 +225,17 @@ A component may be generated successfully but still be unreviewed or blocked by 
 ### Slice 1 — Study workspace foundation
 Study list, study overview, protocol version selection, protocol summary and ingestion state.
 
-### Slice 2 — First artifact workflow
-Study Build status, artifact detail, eCRF draft, library provenance and protocol lineage.
+### Slice 2 — First end-to-end evidence slice
+Study Build status, eCRF draft, Collation List, library provenance, protocol lineage, a thin CARD-501 V1.0→V2.0 semantic-diff demonstration, concise DTA reviewer summary and lightweight Verification Diagnostics. This brings challenge-distinctive evidence forward for the Stage 01 abstract and Stage 02 demonstration.
 
 ### Slice 3 — Connected study build
-Remaining artifacts, cross-artifact dependencies, verification and review queue.
+Remaining artifacts, cross-artifact dependencies, edit-check test cases and review queue.
 
-### Slice 4 — Change and comparison
-CARD-501 amendment comparison, hypothetical impact scenario and cross-study comparison.
+### Slice 4 — Change and comparison depth
+Complete CARD-501 amendment impact, hypothetical impact scenario and cross-study comparison.
 
 ### Slice 5 — Advanced intelligence and polish
-Knowledge Graph, Ask AI, persona defaults, DTA reviewer experience and refined exports.
+Lineage graph enhancements, Ask AI, persona defaults, expanded DTA review and refined exports.
 
 These slices are planning proposals, not a commitment to a particular technology stack or delivery schedule.
 
@@ -247,8 +246,11 @@ These slices are planning proposals, not a commitment to a particular technology
 - Whether artifact editing is inline, spreadsheet-like, or a structured detail editor.
 - Exact review state transitions and whether approval is per row, section or artifact.
 - Export formats and packaging.
-- Which graph relationships are essential for the first release.
+- Which graph relationships are essential for the first release and whether Lineage should remain one tab with Graph/Table views.
 - Whether Ask AI is global to a study or context-sensitive within each screen.
 - How to present uncertainty and match scores without implying false precision.
+- USDM version-diff canonicalization: how to ignore unstable synthetic wrapper IDs while detecting semantic changes in structured and narrative content.
+- Normalization/validation policy for `SUPPxx` targets, DTA `=` versus SDTM `EQ` operators, unlinked DTA concepts, and Codelist/Unit disambiguation.
+- Competition-rule-compliant handling of organiser-only traceability material; it must never enter product UI/runtime or evaluation workflows unless explicitly permitted.
 
 Resolve these through prototypes and reviewed decisions. Do not silently treat an open question as settled.
