@@ -460,7 +460,7 @@ Strict CORS allow-list (same-origin prod, localhost dev).
 - Official exports hard-filter **`WHERE is_active=1 AND is_hypothetical=0`** (draft previews watermarked separately).
 - Verbatim Library + Collation List `.xlsx` headers (unit-tested against all 7 `.xlsx` workbooks + both Collation Lists).
 - **Formula-injection defense:** Never escape `int`/`float`/`bool`/`None` (preserves numeric `TargetDay = -28`!). For `.xlsx`, write unsafe strings (`=`, `+`, `-`, `@`, `\t`, `\r`) with `openpyxl` `cell.data_type='s'` + `cell.quotePrefix=True` (preserves `'+hh:mm'` verbatim!). Use leading `'` **only** in `.csv` (RFC 4180 UTF-8-BOM).
-- Excel limits: truncate cells `>32,767` chars with warning; sanitize sheet names (`≤31` chars, strip `:\/?*[]`, handles `CBPC`=40, `AESI`=33, `IMSC`=32). `EditChecks` puts test cases on separate `TestCases` sheet. Full bundle `.zip`: 8 `.xlsx` + `provenance_lineage.json` + `audit_events.csv` + `verification_report.json` (`Content-Disposition: attachment`, `X-Content-Type-Options: nosniff`).
+- Excel limits: truncate cells `>32,767` chars with warning; sanitize sheet names (`≤31` chars, strip `:\/?*[]`, handles `CBPC`=40, `AESI`=33, `IMSC`=32). `EditChecks` puts test cases on a separate `TestCases` sheet; `DTA` includes a `Reviewer_Summary` tab alongside the 8 verbatim Library sheets. Full bundle `.zip`: 8 `.xlsx` + `provenance_lineage.json` + `audit_events.csv` + `verification_report.json` (`Content-Disposition: attachment`, `X-Content-Type-Options: nosniff`).
 
 ---
 
@@ -492,14 +492,14 @@ Strict CORS allow-list (same-origin prod, localhost dev).
 
 ---
 
-## 8. Open Team Decisions & Intentional Cuts (Ponytail)
+## 8. Locked Team Decisions & Intentional Cuts (Ponytail)
 
-### Open Decisions (Confirm Before Implementation PR 1)
-1. **Raw PS-03 `.zip` in private git:** Keep `materials/ps03/*.zip` tracked in the **private** repo (strictly blocked from Docker/runtime/CI via `.dockerignore` + allow-list), or replace it with a sanitized zip?
-2. **`DTA` Open-Label blinding (`VER-08`):** Keep template text + attach explicit conflict flag/warning *(recommended)*, or auto-rewrite blinded clauses on `Open Label` studies?
-3. **Artifact-level vs row-level `Approve`:** Row-level only (with computed artifact rollup) or also bulk section/artifact approve?
-4. **DTA Excel plain-language tab:** Include a `"Reviewer_Summary"` tab in the DTA `.xlsx` export or keep it UI-only?
-5. **Untracked `.agents/` directory:** Remove before coding PRs?
+### Locked Team Decisions (Confirmed 2026-12-25)
+1. **Raw PS-03 `.zip` in private git:** Keep `materials/ps03/*.zip` tracked in the **private** repo; block it strictly from Docker, runtime, and CI via `.dockerignore`, allow-list extractor, and anti-leak checks.
+2. **`DTA` Open-Label blinding (`VER-08`):** Keep the Library template text verbatim and attach an explicit conflict warning for reviewer sign-off (do not auto-rewrite).
+3. **Human review approval scope:** Row-level `Approve` only, with computed artifact-level status rollup.
+4. **DTA Excel plain-language tab:** Include a `Reviewer_Summary` tab in the exported DTA `.xlsx` alongside the 8 verbatim Library sheets.
+5. **Untracked `.agents/` directory:** Deleted (repo kept clean before implementation PRs).
 
 ### Explicitly Cut / Deferred (Prevent Bloat)
 - **No** Neo4j, Qdrant/Chroma, Redis, Celery, LangGraph, CrewAI, AutoGen, `litellm`, or `defusedxml`.
