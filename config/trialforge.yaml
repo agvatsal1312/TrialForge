@@ -1,0 +1,213 @@
+# TrialForge configuration — single source of truth for non-code parameters.
+# Override runtime settings via environment variables / .env (see backend/app/config.py).
+
+paths:
+  data_dir: data/ps03
+  library_dir: data/ps03/library
+  protocols_dir: data/ps03/protocols
+  collation_examples_dir: data/ps03/collation_examples
+  db_path: /data/trialforge.db
+  golden_cache_dir: golden_cache
+  runtime_cache_dir: /data/cache
+
+library_files:
+  ecrf: Library_eCRF_Specification.json
+  cdash: Library_CDASH_Metadata.json
+  edit_checks: Library_Edit_Check_Specification.json
+  dmp: Library_Data_Management_Plan.json
+  report_list: Library_Report_List.json
+  dta: Library_Data_Transfer_Agreement.json
+  sdtm: Library_SDTM_Metadata.json
+
+normalization:
+  placeholder_codes:
+    - C17649
+  mandatory_global_forms:
+    - IC
+    - DM
+    - MH
+    - IE
+    - AE
+    - CM
+    - DS
+  # 42 verified non-codelist unit strings from Library_eCRF_Specification.Fields.CODELIST_UNIT
+  unit_allow_list:
+    - "%"
+    - "10^9/L"
+    - "C"
+    - "CFU/mL"
+    - "Gy"
+    - "IU"
+    - "IU/L"
+    - "IU/mL"
+    - "MBq"
+    - "beats/min"
+    - "cigarettes/day"
+    - "cm"
+    - "days"
+    - "doses"
+    - "g"
+    - "g/dL"
+    - "g/mL"
+    - "h"
+    - "kg"
+    - "kg/m2"
+    - "mL"
+    - "mg"
+    - "mg/L"
+    - "mg/dL"
+    - "mg/mmol"
+    - "min"
+    - "mm"
+    - "mm2"
+    - "mmHg"
+    - "mmol/L"
+    - "months"
+    - "ms"
+    - "ng/L"
+    - "pH"
+    - "pack-years"
+    - "ratio"
+    - "uSv/h"
+    - "units"
+    - "vg"
+    - "vg/kg"
+    - "weeks"
+    - "years"
+  # 10 SDTM-only codelists (absent from eCRF Codelists after stripping "CL.")
+  sdtm_only_codelist_domain_map:
+    AGEU: [DM]
+    VSTESTCD: [VS]
+    EGTESTCD: [EG]
+    MITESTCD: [MI]
+    FATESTCD: [FA]
+    TRTESTCD: [TR]
+    TUTESTCD: [TU]
+    RSTESTCD: [RS]
+    RSCAT: [RS]
+    NRIND: [LB, VS]
+  # Valid DMP runtime placeholders preserved verbatim
+  dmp_runtime_placeholders:
+    - "{patient-number}"
+    - "{date}"
+    - "{visit}"
+    - "{field}"
+    - "{form}"
+    - "{term}"
+    - "{value}"
+    - "{unit}"
+    - "{test}"
+    - "{site}"
+  # Non-SDTM PRIMARYDOMAIN values in DMP_Items mapped to study-wide or canonical scopes
+  dmp_primary_domain_aliases:
+    ALL: STUDY_WIDE
+    All: STUDY_WIDE
+    Multiple: STUDY_WIDE
+    "Cross-form": STUDY_WIDE
+    "Study-wide": STUDY_WIDE
+    "Protocol": STUDY_WIDE
+    "Randomization": DS
+    "Randomisation": DS
+    "Safety": AE
+    "Efficacy": STUDY_WIDE
+    "Dosing": EX
+    "Exposure": EX
+    "Labs": LB
+  # Allow-listed DTA placeholder pattern: excludes commas and LLOQ/ULOQ tokens
+  dta_placeholder_regex: "<(?!LLOQ\\b|ULOQ\\b)[A-Za-z][A-Za-z0-9 _/-]*>"
+
+ta_ranking:
+  # Soft ranking boost (never hard-blocks cross-TA matches)
+  ta_to_library_level:
+    "Cardiovascular":
+      - Cardiometabolic
+    "Endocrinology / Metabolism":
+      - Cardiometabolic
+    "Oncology":
+      - Oncology
+    "Neurology / Gene Therapy":
+      - Gene Therapy
+    "Infectious Diseases": []
+  # Radioligand Therapies boost is gated strictly by these protocol keywords (never bare "radio"/"radiotherapy")
+  rlt_gate_keywords:
+    - radioligand
+    - dosimetry
+    - "radiation safety"
+    - psma
+    - "spect/ct"
+    - "nuclear medicine"
+  soft_boost_weight: 0.08
+
+matching:
+  weights:
+    lexical: 0.55
+    structured: 0.30
+    embedding: 0.15
+  thresholds:
+    form:
+      reuse: 0.85
+      modify: 0.60
+    field:
+      reuse: 0.88
+      modify: 0.62
+    dta_bc:
+      reuse: 0.85
+      modify: 0.58
+    dmp_item:
+      reuse: 0.82
+      modify: 0.55
+    edit_check:
+      reuse: 0.82
+      modify: 0.55
+
+verification:
+  ver08_blinding_attributes:
+    - "Blinding"
+    - "Reader blinding"
+    - "Treatment code handling"
+    - "Unblinded transfer"
+    - "Emergency unblinding"
+  ver08_blinding_regex: "blind|treatment\\s+(assignment|arm|code)|unblind|placebo"
+  lineage_max_depth: 8
+
+uploads:
+  max_json_mb: 15
+  max_docx_mb: 20
+  max_zip_ratio: 20.0
+  max_zip_entries: 500
+  allowed_extensions:
+    - .json
+    - .docx
+
+llm:
+  # Override via LLM_MODE env var: live | cached | off
+  mode: cached
+  default_profile: default
+  profiles:
+    default:
+      provider: openai_compatible
+      model: gpt-4o-mini
+      base_url: https://api.openai.com/v1
+      temperature: 0.0
+      timeout_sec: 45
+    reasoning:
+      provider: openai_compatible
+      model: o3-mini
+      base_url: https://api.openai.com/v1
+      # temperature intentionally omitted for reasoning models that reject it
+      timeout_sec: 90
+
+agents:
+  max_steps: 5
+  max_tool_calls_per_step: 4
+  max_tool_output_chars: 8000
+  max_repair_attempts: 1
+  max_tokens_per_run: 16000
+  timeout_sec: 60
+
+cors:
+  allowed_origins:
+    - http://localhost:5173
+    - http://127.0.0.1:5173
+    - http://localhost:8000
+    - http://127.0.0.1:8000
