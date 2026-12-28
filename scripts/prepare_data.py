@@ -9,14 +9,18 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
+import re
+import stat
 import sys
+import tempfile
 import zipfile
 from pathlib import Path, PurePosixPath
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "backend"))
 
-from app.core.security import SecurityError, assert_safe_zip_member  # noqa: E402
+from app.core.security import SecurityError, assert_safe_path, assert_safe_zip_member  # noqa: E402
 
 DEFAULT_ZIP_PATH = (
     REPO_ROOT
@@ -25,9 +29,12 @@ DEFAULT_ZIP_PATH = (
     / "NEST3-PS-03_AI-Powered_Study_Build_from_Digital_Protocol_to_CRF_and_SDTM_files.zip"
 )
 DEFAULT_OUTPUT_DIR = REPO_ROOT / "data" / "ps03"
+MAX_MEMBER_BYTES = 50 * 1024 * 1024
+_CHUNK_SIZE = 65_536
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 # Explicit allow-list: archive member path -> (relative output path, expected SHA-256).
-# Strictly excludes Protocols/Protocols/NEST 3.0 Digital Protocols - Library Traceability (Organiser Only).xlsx.
+# Strictly excludes the organiser-only traceability workbook (see docs/DESIGN_DOC.md §4.5).
 ALLOWED_FILES: dict[str, tuple[str, str]] = {
     "Collation Lists/Collation Lists/MAL-203_Collation_List.xlsx": (
         "collation_examples/MAL-203_Collation_List.xlsx",
@@ -152,51 +159,148 @@ ALLOWED_FILES: dict[str, tuple[str, str]] = {
 }
 
 
-def prepare_data(zip_path: Path, output_dir: Path) -> dict[str, object]:
+def _validate_allow_list(allow_list: dict[str, tuple[str, str]]) -> None:
+    seen_dests: set[str] = set()
+    for member, (rel_dest, expected_sha) in allow_list.items():
+        assert_safe_zip_member(member)
+        assert_safe_zip_member(rel_dest)
+        if not _SHA256_RE.fullmatch(expected_sha):
+            raise SecurityError(f"Invalid SHA-256 digest in allow-list for {member}: {expected_sha!r}")
+        key = rel_dest.replace("\\", "/").lower()
+        if key in seen_dests:
+            raise SecurityError(f"Duplicate destination path in allow-list: {rel_dest}")
+        seen_dests.add(key)
+
+
+def _index_zip_entries(zf: zipfile.ZipFile) -> dict[str, zipfile.ZipInfo]:
+    entries: dict[str, zipfile.ZipInfo] = {}
+    seen_norm: dict[str, str] = {}
+    dir_names: set[str] = set()
+
+    for info in zf.infolist():
+        mode = info.external_attr >> 16
+        ftype = stat.S_IFMT(mode)
+        if ftype == stat.S_IFLNK:
+            raise SecurityError(f"Blocked symlink entry in archive: {info.filename}")
+        if ftype and ftype not in (stat.S_IFREG, stat.S_IFDIR):
+            raise SecurityError(f"Blocked non-regular entry in archive: {info.filename}")
+
+        norm = info.filename.replace("\\", "/").rstrip("/")
+        if info.is_dir():
+            dir_names.add(norm)
+            continue
+
+        if info.filename in entries or norm in seen_norm:
+            raise SecurityError(f"Duplicate archive member detected: {info.filename}")
+        seen_norm[norm] = info.filename
+        entries[info.filename] = info
+
+    collisions = sorted(set(seen_norm) & dir_names)
+    if collisions:
+        raise SecurityError(f"Archive contains file/directory name collision(s): {collisions}")
+    return entries
+
+
+def _check_existing_output_safe(output_dir: Path) -> None:
+    if not output_dir.exists():
+        return
+    for existing in output_dir.rglob("*"):
+        if existing.is_symlink():
+            raise SecurityError(f"Blocked pre-existing symlink in output directory: {existing}")
+        if existing.is_file():
+            assert_safe_path(existing, base_dir=output_dir)
+
+
+def _stream_and_verify(
+    zf: zipfile.ZipFile,
+    info: zipfile.ZipInfo,
+    dest_path: Path,
+    expected_sha: str,
+    max_bytes: int,
+) -> tuple[int, str]:
+    """Stream ``info`` to a temp file beside ``dest_path``, enforce byte cap & SHA-256, then atomically replace."""
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    digest = hashlib.sha256()
+    total = 0
+    fd, tmp_name = tempfile.mkstemp(prefix=".tf_tmp_", dir=str(dest_path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as out_f, zf.open(info, "r") as src_f:
+            while True:
+                chunk = src_f.read(_CHUNK_SIZE)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    raise SecurityError(
+                        f"Archive member exceeds size limit ({max_bytes} bytes): {info.filename}"
+                    )
+                digest.update(chunk)
+                out_f.write(chunk)
+
+        actual_sha = digest.hexdigest()
+        if actual_sha != expected_sha:
+            raise SecurityError(
+                f"SHA-256 mismatch for {info.filename}: expected {expected_sha}, got {actual_sha}"
+            )
+        os.replace(tmp_path, dest_path)
+        return total, actual_sha
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _write_json_atomic(path: Path, payload: dict[str, object]) -> None:
+    fd, tmp_name = tempfile.mkstemp(prefix=".tf_manifest_", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(payload, indent=2) + "\n")
+        os.replace(tmp_path, path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def prepare_data(zip_path: Path, output_dir: Path, *, max_member_bytes: int = MAX_MEMBER_BYTES) -> dict[str, object]:
     """Extract only allow-listed, SHA-256-verified files from ``zip_path``."""
     if not zip_path.is_file():
         raise FileNotFoundError(f"PS-03 archive not found: {zip_path}")
 
-    # Validate the allow-list itself before opening any archive member.
-    for member, (rel_dest, _) in ALLOWED_FILES.items():
-        assert_safe_zip_member(member)
-        assert_safe_zip_member(rel_dest)
+    _validate_allow_list(ALLOWED_FILES)
+    _check_existing_output_safe(output_dir)
 
-    output_dir.mkdir(parents=True, exist_ok=True)
     extracted: list[dict[str, object]] = []
     skipped: list[str] = []
 
     with zipfile.ZipFile(zip_path, "r") as zf:
-        archive_members = {info.filename for info in zf.infolist() if not info.is_dir()}
-
-        missing = sorted(set(ALLOWED_FILES) - archive_members)
+        entries = _index_zip_entries(zf)
+        missing = sorted(set(ALLOWED_FILES) - set(entries))
         if missing:
             raise FileNotFoundError(f"Allow-listed files missing from archive: {missing}")
 
-        for member_name in sorted(archive_members):
+        output_dir.mkdir(parents=True, exist_ok=True)
+
+        for member_name in sorted(entries):
             if member_name not in ALLOWED_FILES:
                 skipped.append(member_name)
                 continue
 
             assert_safe_zip_member(member_name)
             rel_dest, expected_sha = ALLOWED_FILES[member_name]
-            payload = zf.read(member_name)
-            actual_sha = hashlib.sha256(payload).hexdigest()
-            if actual_sha != expected_sha:
-                raise SecurityError(
-                    f"SHA-256 mismatch for {member_name}: expected {expected_sha}, got {actual_sha}"
-                )
+            dest_path = output_dir / PurePosixPath(rel_dest)
+            if dest_path.is_symlink():
+                raise SecurityError(f"Blocked symlink destination path: {dest_path}")
+            assert_safe_path(dest_path, base_dir=output_dir)
 
-            dest_path = (output_dir / PurePosixPath(rel_dest)).resolve()
-            dest_path.relative_to(output_dir.resolve())
-            dest_path.parent.mkdir(parents=True, exist_ok=True)
-            dest_path.write_bytes(payload)
-
+            size_bytes, actual_sha = _stream_and_verify(
+                zf, entries[member_name], dest_path, expected_sha, max_member_bytes
+            )
             extracted.append(
                 {
                     "archive_member": member_name,
                     "output_path": rel_dest,
-                    "size_bytes": len(payload),
+                    "size_bytes": size_bytes,
                     "sha256": actual_sha,
                 }
             )
@@ -207,9 +311,7 @@ def prepare_data(zip_path: Path, output_dir: Path) -> dict[str, object]:
         "skipped_count": len(skipped),
         "files": extracted,
     }
-    (output_dir / "manifest.json").write_text(
-        json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
-    )
+    _write_json_atomic(output_dir / "manifest.json", manifest)
     return manifest
 
 
@@ -219,7 +321,12 @@ def main() -> int:
     parser.add_argument("--out", type=Path, default=DEFAULT_OUTPUT_DIR, help="Output directory for sanitized files.")
     args = parser.parse_args()
 
-    manifest = prepare_data(args.zip, args.out)
+    try:
+        manifest = prepare_data(args.zip, args.out)
+    except (SecurityError, FileNotFoundError, zipfile.BadZipFile) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
     print(
         f"Prepared {manifest['extracted_count']} allow-listed files in {args.out} "
         f"(skipped {manifest['skipped_count']} non-allow-listed file(s))."

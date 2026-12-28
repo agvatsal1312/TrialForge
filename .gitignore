@@ -3,6 +3,7 @@
 *.db
 *.db-shm
 *.db-wal
+*.db-journal
 *.sqlite
 *.sqlite3
 
@@ -39,6 +40,6 @@ Thumbs.db
 .vscode/
 .idea/
 
-# Never commit extracted organiser-only or traceability spreadsheets
-*Organiser*Only*
-*Library*Traceability*
+# Never commit extracted organiser-only or traceability spreadsheets (case-insensitive on Linux)
+*[Oo][Rr][Gg][Aa][Nn][Ii][SsZz][Ee][Rr]*[Oo][Nn][Ll][Yy]*
+*[Ll][Ii][Bb][Rr][Aa][Rr][Yy]*[Tt][Rr][Aa][Cc][Ee][Aa][Bb][Ii][Ll][Ii][Tt][Yy]*
