@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import logging
 import sqlite3
 import threading
 from pathlib import Path
+
+logger = logging.getLogger(__name__)
 
 # Single-process writer lock to avoid SQLITE_BUSY under async FastAPI jobs.
 # shortcut: single-process lock only, move to a dedicated writer queue/Postgres if multi-worker is added.
@@ -17,7 +20,7 @@ CREATE TABLE IF NOT EXISTS studies (
     phase TEXT,
     therapeutic_area TEXT,
     blinding_schema TEXT,
-    anchor_day INTEGER,
+    anchor_day INTEGER CHECK (anchor_day IN (0, 1) OR anchor_day IS NULL),
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
 );
 
@@ -31,7 +34,8 @@ CREATE TABLE IF NOT EXISTS protocol_versions (
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
     expires_at TEXT,
     PRIMARY KEY (study_id, version_id),
-    FOREIGN KEY (study_id) REFERENCES studies(study_id)
+    FOREIGN KEY (study_id) REFERENCES studies(study_id),
+    FOREIGN KEY (study_id, parent_version_id) REFERENCES protocol_versions(study_id, version_id)
 );
 
 CREATE TABLE IF NOT EXISTS protocol_entities (
@@ -41,7 +45,7 @@ CREATE TABLE IF NOT EXISTS protocol_entities (
     entity_id TEXT NOT NULL,
     m11_section TEXT,
     data_json TEXT NOT NULL,
-    is_placeholder_code INTEGER NOT NULL DEFAULT 0,
+    is_placeholder_code INTEGER NOT NULL DEFAULT 0 CHECK (is_placeholder_code IN (0, 1)),
     PRIMARY KEY (study_id, version_id, entity_type, entity_id),
     FOREIGN KEY (study_id, version_id) REFERENCES protocol_versions(study_id, version_id)
 );
@@ -65,10 +69,12 @@ CREATE TABLE IF NOT EXISTS protocol_enrichments (
     source_section TEXT,
     proposed_json TEXT NOT NULL,
     rationale TEXT,
-    origin TEXT NOT NULL,
+    origin TEXT NOT NULL CHECK (origin IN ('deterministic', 'library', 'ai_generated', 'human_edited')),
     agent_run_id TEXT,
-    review_status TEXT NOT NULL DEFAULT 'Needs review',
-    row_version INTEGER NOT NULL DEFAULT 1,
+    review_status TEXT NOT NULL DEFAULT 'Needs review' CHECK (
+        review_status IN ('Pending', 'Needs review', 'Changes requested', 'Approved', 'Blocked')
+    ),
+    row_version INTEGER NOT NULL DEFAULT 1 CHECK (row_version >= 1),
     FOREIGN KEY (study_id, version_id) REFERENCES protocol_versions(study_id, version_id)
 );
 
@@ -81,27 +87,37 @@ CREATE TABLE IF NOT EXISTS artifact_rows (
     logical_key TEXT NOT NULL,
     payload_json TEXT NOT NULL,
     ai_draft_json TEXT,
-    classification TEXT CHECK (classification IN ('Reused', 'Reused with modification', 'New') OR classification IS NULL),
+    classification TEXT CHECK (
+        classification IN ('Reused', 'Reused with modification', 'New') OR classification IS NULL
+    ),
     library_item_id TEXT,
     library_version TEXT,
     match_score REAL,
     match_rationale TEXT,
     diff_from_library_json TEXT,
     library_candidate INTEGER CHECK (library_candidate IN (0, 1) OR library_candidate IS NULL),
-    unresolved_decision INTEGER NOT NULL DEFAULT 0,
-    cross_ta_warning INTEGER NOT NULL DEFAULT 0,
+    unresolved_decision INTEGER NOT NULL DEFAULT 0 CHECK (unresolved_decision IN (0, 1)),
+    cross_ta_warning INTEGER NOT NULL DEFAULT 0 CHECK (cross_ta_warning IN (0, 1)),
     origin TEXT NOT NULL CHECK (origin IN ('deterministic', 'library', 'ai_generated', 'human_edited')),
     agent_run_id TEXT,
     error_code TEXT,
-    build_status TEXT NOT NULL CHECK (build_status IN ('Not started', 'Generating', 'Draft', 'Failed', 'Superseded')),
-    review_status TEXT CHECK (review_status IN ('Pending', 'Needs review', 'Changes requested', 'Approved', 'Blocked') OR review_status IS NULL),
-    is_active INTEGER NOT NULL DEFAULT 1,
+    build_status TEXT NOT NULL CHECK (
+        build_status IN ('Not started', 'Generating', 'Draft', 'Failed', 'Superseded')
+    ),
+    review_status TEXT CHECK (
+        review_status IN ('Pending', 'Needs review', 'Changes requested', 'Approved', 'Blocked')
+        OR review_status IS NULL
+    ),
+    is_active INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1)),
     replaces_row_id INTEGER,
-    row_version INTEGER NOT NULL DEFAULT 1,
+    row_version INTEGER NOT NULL DEFAULT 1 CHECK (row_version >= 1),
     build_run_id TEXT,
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
     updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
-    FOREIGN KEY (study_id, version_id) REFERENCES protocol_versions(study_id, version_id)
+    CHECK (build_status != 'Failed' OR review_status IS NULL),
+    CHECK (replaces_row_id IS NULL OR replaces_row_id != row_id),
+    FOREIGN KEY (study_id, version_id) REFERENCES protocol_versions(study_id, version_id),
+    FOREIGN KEY (replaces_row_id) REFERENCES artifact_rows(row_id)
 );
 
 CREATE TABLE IF NOT EXISTS edit_check_test_cases (
@@ -111,7 +127,9 @@ CREATE TABLE IF NOT EXISTS edit_check_test_cases (
     description TEXT NOT NULL,
     fixture_json TEXT NOT NULL,
     expected_result TEXT NOT NULL,
-    test_execution_status TEXT NOT NULL CHECK (test_execution_status IN ('unexecuted', 'passed', 'failed', 'manual_only')),
+    test_execution_status TEXT NOT NULL CHECK (
+        test_execution_status IN ('unexecuted', 'passed', 'failed', 'manual_only')
+    ),
     FOREIGN KEY (check_row_id) REFERENCES artifact_rows(row_id)
 );
 
@@ -121,10 +139,12 @@ CREATE TABLE IF NOT EXISTS lineage_edges (
     version_id TEXT NOT NULL,
     src_type TEXT NOT NULL,
     src_id TEXT NOT NULL,
-    edge_type TEXT NOT NULL,
+    edge_type TEXT NOT NULL CHECK (
+        edge_type IN ('derived_from', 'reused_from', 'validates', 'uses_report', 'enriched_from')
+    ),
     dst_type TEXT NOT NULL,
     dst_id TEXT NOT NULL,
-    is_active INTEGER NOT NULL DEFAULT 1,
+    is_active INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1)),
     build_run_id TEXT,
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
     UNIQUE (study_id, version_id, src_type, src_id, edge_type, dst_type, dst_id),
@@ -139,11 +159,15 @@ CREATE TABLE IF NOT EXISTS diff_links (
     entity_type TEXT NOT NULL,
     src_id TEXT,
     dst_id TEXT,
-    change_type TEXT NOT NULL CHECK (change_type IN ('Added', 'Removed', 'Modified', 'Unchanged', 'structural_pointer_update')),
-    uncertain_match INTEGER NOT NULL DEFAULT 0,
+    change_type TEXT NOT NULL CHECK (
+        change_type IN ('Added', 'Removed', 'Modified', 'Unchanged', 'structural_pointer_update')
+    ),
+    uncertain_match INTEGER NOT NULL DEFAULT 0 CHECK (uncertain_match IN (0, 1)),
     evidence_json TEXT,
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
-    FOREIGN KEY (study_id) REFERENCES studies(study_id)
+    FOREIGN KEY (study_id) REFERENCES studies(study_id),
+    FOREIGN KEY (study_id, src_version_id) REFERENCES protocol_versions(study_id, version_id),
+    FOREIGN KEY (study_id, dst_version_id) REFERENCES protocol_versions(study_id, version_id)
 );
 
 CREATE TABLE IF NOT EXISTS jobs (
@@ -152,9 +176,9 @@ CREATE TABLE IF NOT EXISTS jobs (
     version_id TEXT,
     job_type TEXT NOT NULL,
     idempotency_key TEXT UNIQUE,
-    status TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('Queued', 'Running', 'Generating', 'Done', 'Failed', 'Cancelled')),
     step TEXT,
-    progress REAL NOT NULL DEFAULT 0.0,
+    progress REAL NOT NULL DEFAULT 0.0 CHECK (progress >= 0.0 AND progress <= 1.0),
     error_text TEXT,
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
     updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
@@ -179,11 +203,11 @@ CREATE TABLE IF NOT EXISTS agent_runs (
     output_json TEXT,
     status TEXT NOT NULL,
     error_code TEXT,
-    repair_attempts INTEGER NOT NULL DEFAULT 0,
-    truncated INTEGER NOT NULL DEFAULT 0,
-    latency_ms INTEGER,
-    tokens_in INTEGER,
-    tokens_out INTEGER,
+    repair_attempts INTEGER NOT NULL DEFAULT 0 CHECK (repair_attempts >= 0),
+    truncated INTEGER NOT NULL DEFAULT 0 CHECK (truncated IN (0, 1)),
+    latency_ms INTEGER CHECK (latency_ms IS NULL OR latency_ms >= 0),
+    tokens_in INTEGER CHECK (tokens_in IS NULL OR tokens_in >= 0),
+    tokens_out INTEGER CHECK (tokens_out IS NULL OR tokens_out >= 0),
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
 );
 
@@ -206,6 +230,9 @@ CREATE TABLE IF NOT EXISTS audit_events (
 CREATE INDEX IF NOT EXISTS idx_artifact_rows_lookup
     ON artifact_rows (study_id, version_id, artifact_type, is_active);
 
+CREATE INDEX IF NOT EXISTS idx_edit_check_test_cases_check_row
+    ON edit_check_test_cases (check_row_id);
+
 CREATE INDEX IF NOT EXISTS idx_lineage_edges_src
     ON lineage_edges (study_id, version_id, is_active, src_type, src_id);
 
@@ -214,6 +241,9 @@ CREATE INDEX IF NOT EXISTS idx_lineage_edges_dst
 
 CREATE INDEX IF NOT EXISTS idx_diff_links_pair
     ON diff_links (study_id, src_version_id, dst_version_id, entity_type);
+
+CREATE INDEX IF NOT EXISTS idx_jobs_study_status
+    ON jobs (study_id, version_id, status);
 
 CREATE INDEX IF NOT EXISTS idx_audit_events_study
     ON audit_events (study_id, version_id, created_at);
@@ -239,6 +269,8 @@ def connect(db_path: Path) -> sqlite3.Connection:
     conn.execute("PRAGMA synchronous=NORMAL;")
     conn.execute("PRAGMA busy_timeout=5000;")
     conn.execute("PRAGMA foreign_keys=ON;")
+    # Ensures INSERT OR REPLACE still fires DELETE triggers on append-only audit_events.
+    conn.execute("PRAGMA recursive_triggers=ON;")
     return conn
 
 
@@ -248,39 +280,45 @@ def init_db(db_path: Path) -> None:
     with _WRITE_LOCK:
         conn = connect(db_path)
         try:
-            conn.execute("PRAGMA journal_mode=WAL;")
+            mode = conn.execute("PRAGMA journal_mode=WAL;").fetchone()[0]
+            if str(mode).lower() != "wal":
+                logger.warning("SQLite journal_mode for %s is %r (expected 'wal')", db_path, mode)
             conn.executescript(SCHEMA_SQL)
             conn.commit()
         finally:
             conn.close()
 
 
-def recover_orphaned_jobs(db_path: Path) -> int:
-    """Mark jobs/rows left mid-flight during a crash as Failed on startup."""
+def recover_orphaned_jobs(db_path: Path) -> dict[str, int]:
+    """Mark jobs and artifact rows left mid-flight during a crash as Failed on startup."""
     with _WRITE_LOCK:
         conn = connect(db_path)
         try:
             conn.execute("BEGIN IMMEDIATE;")
-            cur = conn.execute(
+            jobs_cur = conn.execute(
                 """
                 UPDATE jobs
                 SET status = 'Failed',
                     error_text = 'Failed (server restarted)',
                     updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-                WHERE status IN ('Running', 'Generating')
+                WHERE status IN ('Queued', 'Running', 'Generating')
                 """
             )
-            conn.execute(
+            rows_cur = conn.execute(
                 """
                 UPDATE artifact_rows
                 SET build_status = 'Failed',
                     review_status = NULL,
                     error_code = 'server_restarted',
+                    row_version = row_version + 1,
                     updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
                 WHERE build_status = 'Generating'
                 """
             )
             conn.commit()
-            return cur.rowcount
+            return {"jobs": jobs_cur.rowcount, "artifact_rows": rows_cur.rowcount}
+        except Exception:
+            conn.rollback()
+            raise
         finally:
             conn.close()

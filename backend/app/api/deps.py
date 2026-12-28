@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from enum import Enum
+from enum import StrEnum
 
 from fastapi import Header, HTTPException
 
 
-class Persona(str, Enum):
+class Persona(StrEnum):
     CLINICAL_DATA_MANAGER = "Clinical Data Manager"
     CLINICAL_MEDICAL_EXPERT = "Clinical / Medical Expert"
     CENTRAL_MONITOR = "Central Monitor"
@@ -36,6 +36,6 @@ def get_current_actor(
         valid = [p.value for p in Persona]
         raise HTTPException(
             status_code=400,
-            detail=f"Unknown X-TrialForge-Persona {raw!r}. Allowed: {valid}",
+            detail=f"Unknown X-TrialForge-Persona {raw[:64]!r}. Allowed: {valid}",
         ) from exc
     return Actor(actor_id="demo-user", persona=persona)
