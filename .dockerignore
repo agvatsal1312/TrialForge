@@ -1,0 +1,41 @@
+# Raw challenge materials (especially PS-03 zip containing organiser-only file)
+materials/
+
+# Git & local workspace files
+.git/
+.gitignore
+.github/
+.agents/
+.vscode/
+.idea/
+scratch/
+docs/
+tmp/
+
+# Secrets & local DB/runtime state
+**/.env
+**/.env.*
+**/*.db
+**/*.db-shm
+**/*.db-wal
+**/*.db-journal
+**/*.sqlite
+**/*.sqlite3
+
+# Caches, tests & build artifacts
+**/__pycache__/
+**/*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.coverage
+backend/tests/
+**/node_modules/
+frontend/dist/
+dist/
+**/*.log
+
+# Safety net against organiser-only files (recursive & case-insensitive on Linux)
+**/*[Oo][Rr][Gg][Aa][Nn][Ii][SsZz][Ee][Rr]*[Oo][Nn][Ll][Yy]*
+**/*[Ll][Ii][Bb][Rr][Aa][Rr][Yy]*[Tt][Rr][Aa][Cc][Ee][Aa][Bb][Ii][Ll][Ii][Tt][Yy]*
