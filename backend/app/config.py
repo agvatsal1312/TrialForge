@@ -66,14 +66,14 @@ class TARankingConfig(BaseModel):
 
     ta_to_library_level: dict[str, list[str]]
     rlt_gate_keywords: list[str]
-    soft_boost_weight: float = Field(ge=0.0, le=0.5)
+    soft_boost_weight: float = Field(ge=0.0, le=0.5, allow_inf_nan=False)
 
 
 class EntityThresholds(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    reuse: float = Field(ge=0.0, le=1.0)
-    modify: float = Field(ge=0.0, le=1.0)
+    reuse: float = Field(ge=0.0, le=1.0, allow_inf_nan=False)
+    modify: float = Field(ge=0.0, le=1.0, allow_inf_nan=False)
 
     @model_validator(mode="after")
     def _reuse_gte_modify(self) -> EntityThresholds:
@@ -85,16 +85,32 @@ class EntityThresholds(BaseModel):
 class MatchingWeights(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    lexical: float = Field(ge=0.0)
-    structured: float = Field(ge=0.0)
-    embedding: float = Field(ge=0.0)
+    lexical: float = Field(ge=0.0, allow_inf_nan=False)
+    structured: float = Field(ge=0.0, allow_inf_nan=False)
+    embedding: float = Field(ge=0.0, allow_inf_nan=False)
+
+    @model_validator(mode="after")
+    def _non_embedding_positive(self) -> MatchingWeights:
+        if self.lexical + self.structured <= 0:
+            raise ValueError("lexical + structured weights must be > 0 for non-embedding modes")
+        return self
+
+
+class ThresholdsConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    form: EntityThresholds
+    field: EntityThresholds
+    dta_bc: EntityThresholds
+    dmp_item: EntityThresholds
+    edit_check: EntityThresholds
 
 
 class MatchingConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     weights: MatchingWeights
-    thresholds: dict[str, EntityThresholds]
+    thresholds: ThresholdsConfig
 
 
 class VerificationConfig(BaseModel):
@@ -116,7 +132,7 @@ class UploadsConfig(BaseModel):
 
     max_json_mb: int = Field(ge=1, le=200)
     max_docx_mb: int = Field(ge=1, le=200)
-    max_zip_ratio: float = Field(ge=1.0, le=200.0)
+    max_zip_ratio: float = Field(ge=1.0, le=200.0, allow_inf_nan=False)
     max_zip_entries: int = Field(ge=1, le=5000)
     allowed_extensions: list[str]
 
@@ -127,7 +143,7 @@ class ModelProfile(BaseModel):
     provider: str
     model: str
     base_url: str | None = None
-    temperature: float | None = Field(default=None, ge=0.0, le=2.0)
+    temperature: float | None = Field(default=None, ge=0.0, le=2.0, allow_inf_nan=False)
     timeout_sec: int = Field(default=60, ge=5, le=600)
 
 
@@ -181,38 +197,107 @@ class TrialForgeConfig(BaseModel):
         canonical = json.dumps(self.model_dump(mode="json"), sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
+    def cache_config_hash(self) -> str:
+        """Return a SHA-256 hash excluding runtime/env-only fields so golden_cache replays cleanly."""
+        data = self.model_dump(mode="json")
+        data.pop("paths", None)
+        data.pop("cors", None)
+        data.pop("uploads", None)
+        llm_data = data.get("llm")
+        if isinstance(llm_data, dict):
+            llm_data.pop("mode", None)
+            profiles = llm_data.get("profiles")
+            if isinstance(profiles, dict):
+                for profile in profiles.values():
+                    if isinstance(profile, dict):
+                        profile.pop("timeout_sec", None)
+                        profile.pop("base_url", None)
+        agents_data = data.get("agents")
+        if isinstance(agents_data, dict):
+            agents_data.pop("timeout_sec", None)
+        canonical = json.dumps(data, sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _strip_inline_comment(value: str) -> str:
+    in_quote: str | None = None
+    for idx, ch in enumerate(value):
+        if ch in ('"', "'") and (idx == 0 or value[idx - 1] != "\\"):
+            if in_quote is None:
+                in_quote = ch
+            elif in_quote == ch:
+                in_quote = None
+        elif ch == "#" and in_quote is None and (idx == 0 or value[idx - 1].isspace()):
+            return value[:idx].rstrip()
+    return value
+
+
+def _unquote_once(value: str) -> str:
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in ('"', "'"):
+        return value[1:-1]
+    return value
+
 
 def load_dotenv_file(dotenv_path: Path) -> dict[str, str]:
     """Minimal zero-dep `.env` reader (does not mutate `os.environ`)."""
     values: dict[str, str] = {}
     if not dotenv_path.is_file():
         return values
-    for raw_line in dotenv_path.read_text(encoding="utf-8").splitlines():
+    for raw_line in dotenv_path.read_text(encoding="utf-8-sig").splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
+        if line.startswith("export ") and line[7:].lstrip():
+            line = line[7:].lstrip()
         key, val = line.split("=", 1)
-        values[key.strip()] = val.strip().strip('"').strip("'")
+        values[key.strip()] = _unquote_once(_strip_inline_comment(val.strip()))
     return values
+
+
+def _non_blank(env: dict[str, str], key: str) -> str | None:
+    raw = env.get(key)
+    if raw is None:
+        return None
+    stripped = raw.strip()
+    return stripped or None
 
 
 def _apply_env_overrides(raw: dict[str, object], env: dict[str, str]) -> dict[str, object]:
     """Apply supported environment / `.env` overrides onto the parsed YAML dict."""
-    paths = dict(raw.get("paths", {}))  # type: ignore[arg-type]
-    llm = dict(raw.get("llm", {}))  # type: ignore[arg-type]
-
-    if "TRIALFORGE_DATA_DIR" in env:
-        paths["data_dir"] = env["TRIALFORGE_DATA_DIR"]
-    if "TRIALFORGE_DB_PATH" in env:
-        paths["db_path"] = env["TRIALFORGE_DB_PATH"]
-    if "LLM_MODE" in env:
-        llm["mode"] = env["LLM_MODE"].strip().lower()
-    if "LLM_DEFAULT_PROFILE" in env:
-        llm["default_profile"] = env["LLM_DEFAULT_PROFILE"].strip()
-
     updated = dict(raw)
-    updated["paths"] = paths
-    updated["llm"] = llm
+
+    raw_paths = raw.get("paths")
+    if isinstance(raw_paths, dict):
+        paths = dict(raw_paths)
+        data_dir = _non_blank(env, "TRIALFORGE_DATA_DIR")
+        if data_dir is not None:
+            old_data_dir = str(paths.get("data_dir", "")).rstrip("/\\")
+            new_data_dir = data_dir.rstrip("/\\")
+            paths["data_dir"] = data_dir
+            for sub_key, suffix in (
+                ("library_dir", "library"),
+                ("protocols_dir", "protocols"),
+                ("collation_examples_dir", "collation_examples"),
+            ):
+                cur = str(paths.get(sub_key, "")).replace("\\", "/")
+                if old_data_dir and cur == f"{old_data_dir.replace(chr(92), '/')}/{suffix}":
+                    paths[sub_key] = f"{new_data_dir}/{suffix}"
+        db_path = _non_blank(env, "TRIALFORGE_DB_PATH")
+        if db_path is not None:
+            paths["db_path"] = db_path
+        updated["paths"] = paths
+
+    raw_llm = raw.get("llm")
+    if isinstance(raw_llm, dict):
+        llm = dict(raw_llm)
+        llm_mode = _non_blank(env, "LLM_MODE")
+        if llm_mode is not None:
+            llm["mode"] = llm_mode.lower()
+        default_profile = _non_blank(env, "LLM_DEFAULT_PROFILE")
+        if default_profile is not None:
+            llm["default_profile"] = default_profile
+        updated["llm"] = llm
+
     return updated
 
 
@@ -223,7 +308,10 @@ def load_config(
     dotenv_path: Path | None = None,
 ) -> TrialForgeConfig:
     """Load and validate TrialForge configuration from YAML + optional `.env` / env overrides."""
-    target = config_path or Path(os.environ.get("TRIALFORGE_CONFIG", str(DEFAULT_CONFIG_PATH)))
+    merged_env = load_dotenv_file(dotenv_path or (REPO_ROOT / ".env"))
+    merged_env.update(os.environ if env is None else env)
+    env_cfg = _non_blank(merged_env, "TRIALFORGE_CONFIG")
+    target = config_path or Path(env_cfg if env_cfg is not None else str(DEFAULT_CONFIG_PATH))
     if not target.is_file():
         raise FileNotFoundError(f"Configuration file not found: {target}")
 
@@ -231,8 +319,6 @@ def load_config(
     if not isinstance(raw, dict):
         raise ValueError(f"Configuration root must be a YAML mapping: {target}")
 
-    merged_env = load_dotenv_file(dotenv_path or (REPO_ROOT / ".env"))
-    merged_env.update(os.environ if env is None else env)
     merged = _apply_env_overrides(raw, merged_env)
     return TrialForgeConfig.model_validate(merged)
 

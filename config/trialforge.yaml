@@ -98,23 +98,22 @@ normalization:
     - "{unit}"
     - "{test}"
     - "{site}"
-  # Non-SDTM PRIMARYDOMAIN values in DMP_Items mapped to study-wide or canonical scopes
+  # Non-SDTM PRIMARYDOMAIN values in DMP_Items (IC resolves via eCRF.Forms)
   dmp_primary_domain_aliases:
     ALL: STUDY_WIDE
-    All: STUDY_WIDE
     Multiple: STUDY_WIDE
-    "Cross-form": STUDY_WIDE
-    "Study-wide": STUDY_WIDE
-    "Protocol": STUDY_WIDE
-    "Randomization": DS
-    "Randomisation": DS
-    "Safety": AE
-    "Efficacy": STUDY_WIDE
-    "Dosing": EX
-    "Exposure": EX
-    "Labs": LB
-  # Allow-listed DTA placeholder pattern: excludes commas and LLOQ/ULOQ tokens
-  dta_placeholder_regex: "<(?!LLOQ\\b|ULOQ\\b)[A-Za-z][A-Za-z0-9 _/-]*>"
+    PK: PC
+    Response: RS
+    "Tumor Assessment": TR
+    "Tumor Identification": TU
+    IN: STUDY_WIDE
+    "Bone Marrow": MI
+    "Extranodal Assessment": TU
+    "Lymph Node Assessment": TR
+    "Organ Assessment": TR
+    "PET-CT Assessment": TR
+  # Allow-listed DTA placeholder pattern: excludes commas and LLOQ/ULOQ tokens (case-insensitive)
+  dta_placeholder_regex: "<(?!(?i:LLOQ|ULOQ)\\b)[A-Za-z][A-Za-z0-9 _/-]*>"
 
 ta_ranking:
   # Soft ranking boost (never hard-blocks cross-TA matches)
