@@ -2,7 +2,7 @@
 
 > **Tagline:** *From Digital Protocols to Structured Clinical Studies.*  
 > **Hackathon Track:** Novartis NEST 3.0 — Problem Statement 03 (`PS-03`): *AI-Powered Study Build from Digital Protocol to CRF and SDTM*  
-> **Status:** Complete 7-phase baseline — Phases 3, 4, and 5–7 independently adversarially reviewed (2 rounds each; all Blockers/Highs closed)  
+> **Status:** Proposed 7-phase implementation baseline. This document describes planned architecture and behavior. No application code has been implemented yet. Phases 3, 4, and 5–7 received two independent adversarial review rounds each; all reported Blockers and Highs were closed in the design.
 > **Date:** 2026-12-25  
 > **Related Docs:** [AGENTS.md](../AGENTS.md) · [PRODUCT_BLUEPRINT.md](./PRODUCT_BLUEPRINT.md) · [WIREFRAMES.md](./WIREFRAMES.md)
 

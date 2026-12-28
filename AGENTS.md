@@ -444,14 +444,11 @@ Use AI where language interpretation, semantic matching, drafting or explanation
 
 AI-generated content must not be treated as authoritative merely because it was generated. Surface confidence/uncertainty and route consequential decisions to a human reviewer.
 
-### 11.4 Architecture is not frozen
+### 11.4 Current implementation baseline
 
-No final framework, database, orchestration library, model provider, deployment platform or frontend architecture is mandated by the challenge guide. Do not infer a stack from this file. Before selecting or changing architecture:
-- inspect the current repository and existing implementation;
-- prefer consistency with established project conventions;
-- explain trade-offs and avoid unnecessary complexity;
-- keep file names, filters and thresholds configurable, as required by the guide; and
-- update this document when a meaningful architectural decision becomes established.
+The challenge guide does not mandate a framework, database, orchestration library, model provider, deployment platform or frontend architecture. For the initial implementation, use the architecture proposed in `docs/DESIGN_DOC.md` as the team's current baseline: a FastAPI and React/Vite application with SQLite and bounded optional LLM support. This is a team choice, not a challenge requirement. Change it when implementation evidence or a concrete constraint justifies the change, and update both documents in the same reviewed PR. Keep file names, filters and thresholds configurable as required by the guide.
+
+The detailed design is a plan. It does not mean those components have been implemented or verified in code. When implementation exposes uncertainty in a data contract or behavior, record the evidence and update this guide before downstream work depends on the changed decision.
 
 ## 12. Non-goals and guardrails
 

@@ -222,6 +222,15 @@ Study list, study overview, protocol version selection, protocol summary and ing
 ### Slice 2 — First end-to-end evidence slice
 Study Build status, eCRF draft, Collation List, library provenance, protocol lineage, a thin CARD-501 V1.0→V2.0 semantic-diff demonstration, concise DTA reviewer summary and lightweight Verification Diagnostics. This brings challenge-distinctive evidence forward for the Stage 01 abstract and Stage 02 demonstration.
 
+**Slice 2 acceptance checks**
+- Import CARD-501 V1.0 and V2.0 from the supplied USDM JSON and associated ICH M11 documents. Show the selected study version and report parse warnings.
+- Generate a reviewable eCRF draft and Collation List for each version. Preserve library provenance and source protocol identifiers on derived components.
+- Open a generated component and navigate to its protocol evidence and any matched library item. Show missing or ambiguous lineage explicitly.
+- Compare V1.0 with V2.0 and show the changed protocol elements, affected generated components, and evidence for each reported change.
+- Show a DTA reviewer summary with unresolved details called out. Export the first-slice artifacts with source and draft status information.
+- Run deterministic checks for the first-slice references and mappings. Display failures and warnings without silently changing generated content.
+- Provide a documented local startup path and one repeatable command or checklist that exercises the complete slice.
+
 ### Slice 3 — Connected study build
 Remaining artifacts, cross-artifact dependencies, edit-check test cases and review queue.
 
@@ -238,7 +247,7 @@ These slices are planning proposals, not a commitment to a particular technology
 - Exact roles, permissions and whether multi-user collaboration is required for the demo.
 - Whether generation is initiated per artifact, by dependency-aware batches, or both.
 - Whether artifact editing is inline, spreadsheet-like, or a structured detail editor.
-- Exact review state transitions and whether approval is per row, section or artifact.
+- Detailed review-state transitions beyond the locked row-level approval decision in `DESIGN_DOC.md` §8.
 - Export formats and packaging.
 - Which graph relationships are essential for the first release and whether Lineage should remain one tab with Graph/Table views.
 - Whether Ask AI is global to a study or context-sensitive within each screen.
