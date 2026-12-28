@@ -1,0 +1,135 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  backend:
+    name: Backend lint & tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Check backend presence
+        id: check
+        run: |
+          if [ -d backend/app ] || [ -d backend/tests ] || [ -f scripts/prepare_data.py ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            echo "No backend/scripts code on this branch yet; skipping."
+          fi
+
+      - name: Install dependencies
+        if: steps.check.outputs.present == 'true'
+        run: |
+          python -m pip install --upgrade pip
+          if [ -f backend/requirements.txt ]; then
+            pip install -r backend/requirements.txt
+          fi
+          pip install pytest pytest-cov httpx ruff
+
+      - name: Lint (ruff)
+        if: steps.check.outputs.present == 'true'
+        run: |
+          TARGETS=""
+          [ -d backend ] && TARGETS="$TARGETS backend"
+          [ -d scripts ] && TARGETS="$TARGETS scripts"
+          ruff check $TARGETS
+
+      - name: Test (pytest)
+        if: steps.check.outputs.present == 'true' && hashFiles('backend/tests/**/test_*.py') != ''
+        run: pytest backend/tests -v --cov=backend/app --cov-report=term-missing
+
+  frontend:
+    name: Frontend typecheck & build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check frontend presence
+        id: check
+        run: |
+          if [ -f frontend/package.json ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            echo "No frontend/package.json on this branch yet; skipping."
+          fi
+
+      - uses: actions/setup-node@v4
+        if: steps.check.outputs.present == 'true'
+        with:
+          node-version: "22"
+
+      - name: Install & build
+        if: steps.check.outputs.present == 'true'
+        working-directory: frontend
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install
+          fi
+          npm run build
+
+  docker:
+    name: Data prep & Docker smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Verify sanitized data prep
+        if: hashFiles('scripts/prepare_data.py') != ''
+        run: |
+          python scripts/prepare_data.py --out /tmp/ps03_ci
+          BAD_PREP="$(find /tmp/ps03_ci \( -iname '*organiser*' -o -iname '*organizer*' -o -iname '*traceability*' \))"
+          if [ -n "$BAD_PREP" ]; then
+            echo "Forbidden entries found in prepared data:"
+            echo "$BAD_PREP"
+            exit 1
+          fi
+
+      - name: Build Docker image & smoke check
+        if: hashFiles('Dockerfile') != ''
+        run: |
+          docker build -t trialforge:ci .
+          BAD_FILES="$(docker run --rm --user 0 --entrypoint sh trialforge:ci -c "find /app /data \( -iname '*organiser*' -o -iname '*organizer*' -o -iname '*traceability*' \)")"
+          if [ -n "$BAD_FILES" ]; then
+            echo "Forbidden entries found in Docker image:"
+            echo "$BAD_FILES"
+            exit 1
+          fi
+          test "$(docker run --rm --entrypoint id trialforge:ci -u)" -ne 0
+          docker run -d --name tf-smoke -p 8000:8000 -e LLM_MODE=off trialforge:ci
+          trap 'docker logs tf-smoke || true; docker rm -f tf-smoke || true' EXIT
+          for i in $(seq 1 20); do
+            if curl -sf http://127.0.0.1:8000/api/v1/health; then
+              echo ""
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "Health check failed"
+          exit 1
