@@ -1,0 +1,13 @@
+services:
+  trialforge:
+    build: .
+    ports:
+      - "8000:8000"
+    volumes:
+      - trialforge-data:/data
+    environment:
+      TRIALFORGE_DB_PATH: /data/trialforge.db
+      LLM_MODE: ${LLM_MODE:-cached}
+
+volumes:
+  trialforge-data:
