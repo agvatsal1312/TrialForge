@@ -12,22 +12,29 @@ from pydantic import BaseModel, Field
 from app.config import TrialForgeConfig, get_config
 from app.core.normalize.text import (
     extract_code_decode,
+    has_placeholder_code_recursive,
     is_placeholder_code,
     strip_html,
 )
-from app.core.security import assert_safe_path
+from app.core.security import SecurityError, assert_safe_path
 from app.db.database import _WRITE_LOCK, connect
 
 DataSourceKind = Literal["edc", "external", "hybrid"]
 VisitType = Literal["Scheduled", "Repeating", "Event-driven", "Unscheduled", "Log"]
 
+_BYTES_PER_MB = 1024 * 1024
 _ISO_DAYS_RE = re.compile(r"^P(?:(\d+)W)?(?:(\d+)D)?$")
 _DAY_LABEL_RE = re.compile(r"\bDay\s+(-?\d+)\b", re.IGNORECASE)
 _SUBDAY_WINDOW_RE = re.compile(r"(±|\+/-)\s*\d+\s*(?:h|hr|hrs|hour|hours|min|mins|minutes)\b", re.IGNORECASE)
-_OVERRIDE_WINDOW_RE = re.compile(r"\(([A-Za-z][^)]*(?:±|\+/-)\s*\d+\s*(?:d|day|days|w|week|weeks|h|hr|hours))\)", re.I)
+_OVERRIDE_WINDOW_RE = re.compile(
+    r"\((?!(?:and|then)\s)([A-Za-z][^)]*(?:±|\+/-)\s*\d+\s*"
+    r"(?:d|day|days|w|week|weeks|h|hr|hrs|hour|hours|min|mins|minutes))\)",
+    re.IGNORECASE,
+)
 _AGE_NOTE_RE = re.compile(r"\b\d+\s*(?:month|months|week|weeks|year|years)\s+of\s+age\b", re.IGNORECASE)
 _ARM_PREFIX_RE = re.compile(r"^([A-Za-z0-9\-]+)\s+arm\s*[–—-]", re.IGNORECASE)
-_SECTION_NUM_RE = re.compile(r"(\d+(?:\.\d+)*)")
+_MULTI_DAY_LIST_RE = re.compile(r"\band\s+Day\s+\d+", re.IGNORECASE)
+_SECTION_NUM_RE = re.compile(r"^(?:Section|Sec\.?|Appendix)?\s*(\d+(?:\.\d+)*)\b", re.IGNORECASE)
 _EXTERNAL_HINT_RE = re.compile(
     r"\b(external|central\s+(?:lab|laboratory|imaging|reader|over-read|dosimetry)|"
     r"core\s+(?:echo|echocardiography|lab|laboratory)|irt|bicr|cgm\s+vendor|"
@@ -120,11 +127,15 @@ def _ext_map(obj: dict[str, Any]) -> dict[str, str]:
     return out
 
 
-def _parse_iso_days(value: str | None) -> int | None:
+def _parse_iso_days(value: str | None, warnings: list[str] | None = None, context: str = "") -> int | None:
     if not value:
         return None
-    match = _ISO_DAYS_RE.match(value.strip())
-    if not match:
+    stripped = value.strip()
+    match = _ISO_DAYS_RE.match(stripped)
+    if not match or not (match.group(1) or match.group(2)):
+        if warnings is not None:
+            prefix = f"{context}: " if context else ""
+            warnings.append(f"{prefix}Unrecognized ISO day duration {stripped!r}; left unspecified.")
         return None
     weeks = int(match.group(1) or 0)
     days = int(match.group(2) or 0)
@@ -155,15 +166,15 @@ def classify_data_source(raw: str | None) -> DataSourceKind:
 
 def _classify_visit_type(label: str, timing_text: str | None, target_day: int | None) -> VisitType:
     low = f"{label} {timing_text or ''}".lower()
-    if "unscheduled" in low:
+    if "unscheduled" in low or "early termination" in low or "(et)" in low:
         return "Unscheduled"
-    if "every " in low or "then every" in low or "visits " in label.lower():
-        return "Repeating"
-    if target_day is None and any(
-        tok in low for tok in ("early termination", "(et)", "end of treatment", "(eot)", "end-of-study", "(eos)",
-                               "safety follow-up", "long-term follow-up")
+    if (
+        "then every" in low
+        or re.search(r"\bevery\s+\d+\s*(?:day|days|week|weeks|month|months|year|years)\b", low)
+        or "visits " in label.lower()
+        or _MULTI_DAY_LIST_RE.search(timing_text or "")
     ):
-        return "Event-driven"
+        return "Repeating"
     if target_day is None:
         return "Event-driven"
     return "Scheduled"
@@ -196,7 +207,7 @@ def derive_folder_oid(
         base = "SFU"
     elif "post-dose" in low and target_day == 0:
         base = "D0PD"
-    elif m_v := re.search(r"\bVisit\s+(\d+[A-Za-z]?)\b", label, re.IGNORECASE):
+    elif m_v := re.search(r"\bVisits?\s+(\d+[A-Za-z]?)\b", label, re.IGNORECASE):
         base = f"V{m_v.group(1).upper()}"
     elif arm := _ARM_PREFIX_RE.match(label):
         token = _NON_ALNUM_RE.sub("", arm.group(1)).upper()[:4]
@@ -215,12 +226,16 @@ def derive_folder_oid(
     return candidate
 
 
-def _extract_anchor_day(timings: list[dict[str, Any]]) -> int | None:
+def _extract_anchor_day(timings: list[dict[str, Any]], warnings: list[str]) -> int | None:
     for timing in timings:
         if extract_code_decode(timing.get("type")) == "Fixed Reference":
             m = _DAY_LABEL_RE.search(str(timing.get("valueLabel") or ""))
             if m:
-                return int(m.group(1))
+                day = int(m.group(1))
+                if day in (0, 1):
+                    return day
+                warnings.append(f"Unexpected Fixed Reference anchor_day={day}; expected 0 or 1.")
+                return None
     return None
 
 
@@ -232,12 +247,25 @@ def _build_visit_schedule(sd: dict[str, Any], warnings: list[str]) -> VisitSched
     timings = st.get("timings") or []
     instances = st.get("instances") or []
     tmap = {t["id"]: t for t in timings if isinstance(t, dict) and t.get("id")}
-    imap_by_enc: dict[str, dict[str, Any]] = {}
-    for inst in instances:
-        if isinstance(inst, dict) and inst.get("encounterId"):
-            imap_by_enc[inst["encounterId"]] = inst
+    tmap_by_inst = {
+        t["relativeFromScheduledInstanceId"]: t
+        for t in timings
+        if isinstance(t, dict) and t.get("relativeFromScheduledInstanceId")
+    }
 
-    anchor_day = _extract_anchor_day(timings)
+    inst_by_enc: dict[str, dict[str, Any]] = {}
+    activities_by_enc: dict[str, list[str]] = {}
+    for inst in instances:
+        if not isinstance(inst, dict) or not inst.get("encounterId"):
+            continue
+        enc_key = inst["encounterId"]
+        inst_by_enc.setdefault(enc_key, inst)
+        merged = activities_by_enc.setdefault(enc_key, [])
+        for aid in inst.get("activityIds") or []:
+            if aid not in merged:
+                merged.append(aid)
+
+    anchor_day = _extract_anchor_day(timings, warnings)
     if anchor_day is None:
         warnings.append("Could not determine anchor_day from Fixed Reference timing.")
 
@@ -251,14 +279,15 @@ def _build_visit_schedule(sd: dict[str, Any], warnings: list[str]) -> VisitSched
         target_day = _safe_int(exts.get("nominalStudyDay"))
         nominal_week = _safe_int(exts.get("nominalStudyWeek"))
 
-        timing = tmap.get(enc.get("scheduledAtId"))
+        inst = inst_by_enc.get(enc_id, {})
+        timing = tmap.get(enc.get("scheduledAtId")) or tmap_by_inst.get(inst.get("id"))
         timing_type = extract_code_decode(timing.get("type")) if timing else None
         value_label = timing.get("valueLabel") if timing else None
         window_label = timing.get("windowLabel") if timing else None
         timing_text = str(window_label or desc or "").strip() or None
 
-        win_before = _parse_iso_days(timing.get("windowLower")) if timing else None
-        win_after = _parse_iso_days(timing.get("windowUpper")) if timing else None
+        win_before = _parse_iso_days(timing.get("windowLower"), warnings, enc_id) if timing else None
+        win_after = _parse_iso_days(timing.get("windowUpper"), warnings, enc_id) if timing else None
 
         day_warning: str | None = None
         if target_day is not None and value_label:
@@ -277,7 +306,6 @@ def _build_visit_schedule(sd: dict[str, Any], warnings: list[str]) -> VisitSched
         age_match = _AGE_NOTE_RE.search(f"{label} {timing_text or ''}")
         arm_match = _ARM_PREFIX_RE.match(label)
 
-        inst = imap_by_enc.get(enc_id, {})
         visit_type = _classify_visit_type(label, timing_text, target_day)
         folder_oid = derive_folder_oid(label, target_day, visit_type, used_oids, enc_id)
 
@@ -299,7 +327,7 @@ def _build_visit_schedule(sd: dict[str, Any], warnings: list[str]) -> VisitSched
                 activity_window_override=override_match.group(1) if override_match else None,
                 arm_qualifier=arm_match.group(1) if arm_match else None,
                 epoch_id=inst.get("epochId"),
-                activity_ids=list(inst.get("activityIds") or []),
+                activity_ids=activities_by_enc.get(enc_id, []),
                 day_mismatch_warning=day_warning,
             )
         )
@@ -318,21 +346,25 @@ def parse_usdm_dict(
     placeholders = set(cfg.normalization.placeholder_codes)
     warnings: list[str] = []
 
-    study = doc.get("study") or {}
-    versions = study.get("versions") or []
-    if not versions:
+    study = doc.get("study")
+    if not isinstance(study, dict):
+        raise ValueError("USDM JSON missing study object")
+    versions = study.get("versions")
+    if not isinstance(versions, list) or not versions or not isinstance(versions[0], dict):
         raise ValueError("USDM JSON missing study.versions[0]")
     ver = versions[0]
-    designs = ver.get("studyDesigns") or []
-    if not designs:
+    designs = ver.get("studyDesigns")
+    if not isinstance(designs, list) or not designs or not isinstance(designs[0], dict):
         raise ValueError("USDM JSON missing study.versions[0].studyDesigns[0]")
     sd = designs[0]
 
     identifiers = ver.get("studyIdentifiers") or []
-    study_id = str((identifiers[0] or {}).get("text") if identifiers else study.get("name") or "UNKNOWN")
+    first_ident = identifiers[0] if identifiers and isinstance(identifiers[0], dict) else {}
+    study_id = str(first_ident.get("text") or study.get("name") or "UNKNOWN")
     version_id = str(ver.get("versionIdentifier") or "1.0")
     titles = ver.get("titles") or []
-    title = str((titles[0] or {}).get("text")) if titles else None
+    raw_title = titles[0].get("text") if titles and isinstance(titles[0], dict) else None
+    title = str(raw_title) if raw_title is not None else None
     phase = extract_code_decode(sd.get("studyPhase"))
     tas = [extract_code_decode(t) for t in sd.get("therapeuticAreas") or []]
     therapeutic_area = next((t for t in tas if t), None)
@@ -342,80 +374,134 @@ def parse_usdm_dict(
 
     activities: list[ParsedActivity] = []
     entities: list[tuple[str, str, str | None, dict[str, Any], bool]] = []
+    seen_entities: set[tuple[str, str]] = set()
+
+    def add_entity(
+        entity_type: str, entity_id: str, m11_section: str | None, data: dict[str, Any], is_ph: bool
+    ) -> None:
+        key = (entity_type, entity_id)
+        if key in seen_entities:
+            warnings.append(f"Duplicate entity ({entity_type}, {entity_id}); keeping first.")
+            return
+        seen_entities.add(key)
+        entities.append((entity_type, entity_id, m11_section, data, is_ph))
 
     for enc in sd.get("encounters") or []:
         eid = enc.get("id", "")
-        is_ph = is_placeholder_code(enc.get("type"), placeholders)
-        entities.append(("encounter", eid, "1.3", enc, is_ph))
+        add_entity("encounter", eid, "1.3", enc, is_placeholder_code(enc.get("type"), placeholders))
+
+    schedules = sd.get("scheduleTimelines") or []
+    if schedules and isinstance(schedules[0], dict):
+        for timing in schedules[0].get("timings") or []:
+            if isinstance(timing, dict) and timing.get("id"):
+                add_entity("timing", timing["id"], "1.3", timing, has_placeholder_code_recursive(timing, placeholders))
+        for inst in schedules[0].get("instances") or []:
+            if isinstance(inst, dict) and inst.get("id"):
+                add_entity(
+                    "scheduled_instance",
+                    inst["id"],
+                    "1.3",
+                    inst,
+                    has_placeholder_code_recursive(inst, placeholders),
+                )
 
     for act in sd.get("activities") or []:
         aid = act.get("id", "")
         exts = _ext_map(act)
         ds_raw = exts.get("dataSource")
         ds_kind = classify_data_source(ds_raw)
-        is_ph = any(is_placeholder_code(v, placeholders) for v in act.values() if isinstance(v, dict))
-        parsed_act = ParsedActivity(
-            activity_id=aid,
-            name=str(act.get("label") or act.get("name") or aid),
-            category=exts.get("category"),
-            data_source=ds_raw,
-            data_source_kind=ds_kind,
-            m11_section=exts.get("m11Section"),
-            biomedical_concept_ids=list(act.get("biomedicalConceptIds") or []),
-            raw=act,
+        is_ph = has_placeholder_code_recursive(act, placeholders)
+        activities.append(
+            ParsedActivity(
+                activity_id=aid,
+                name=str(act.get("label") or act.get("name") or aid),
+                category=exts.get("category"),
+                data_source=ds_raw,
+                data_source_kind=ds_kind,
+                m11_section=exts.get("m11Section"),
+                biomedical_concept_ids=list(act.get("biomedicalConceptIds") or []),
+                raw=act,
+            )
         )
-        activities.append(parsed_act)
-        entities.append(("activity", aid, exts.get("m11Section"), act, is_ph))
+        add_entity("activity", aid, exts.get("m11Section"), act, is_ph)
 
     bcs: list[ParsedBiomedicalConcept] = []
     for bc in ver.get("biomedicalConcepts") or []:
         bid = bc.get("id", "")
         exts = _ext_map(bc)
         is_ph = is_placeholder_code(bc.get("code"), placeholders)
-        parsed_bc = ParsedBiomedicalConcept(
-            bc_id=bid,
-            name=str(bc.get("label") or bc.get("name") or bid),
-            proposed_test_code=exts.get("proposedTestCode"),
-            protocol_unit=exts.get("protocolUnit"),
-            target_sdtm_domain=exts.get("targetSdtmDomain"),
-            specimen=exts.get("specimen"),
-            panel=exts.get("panel"),
-            is_placeholder_code=is_ph,
-            raw=bc,
+        bcs.append(
+            ParsedBiomedicalConcept(
+                bc_id=bid,
+                name=str(bc.get("label") or bc.get("name") or bid),
+                proposed_test_code=exts.get("proposedTestCode"),
+                protocol_unit=exts.get("protocolUnit"),
+                target_sdtm_domain=exts.get("targetSdtmDomain"),
+                specimen=exts.get("specimen"),
+                panel=exts.get("panel"),
+                is_placeholder_code=is_ph,
+                raw=bc,
+            )
         )
-        bcs.append(parsed_bc)
-        entities.append(("biomedical_concept", bid, None, bc, is_ph))
+        add_entity("biomedical_concept", bid, None, bc, is_ph)
 
     for ec in sd.get("eligibilityCriteria") or []:
-        ec_id = ec.get("id", "")
         is_ph = is_placeholder_code(ec.get("category"), placeholders)
-        entities.append(("eligibility_criterion", ec_id, "5.1", ec, is_ph))
+        add_entity("eligibility_criterion", ec.get("id", ""), "5.1", ec, is_ph)
+
+    for item in ver.get("eligibilityCriterionItems") or []:
+        if isinstance(item, dict) and item.get("id"):
+            add_entity("eligibility_criterion_item", item["id"], "5.1", item, False)
 
     for cond in ver.get("conditions") or []:
-        cid = cond.get("id", "")
-        entities.append(("condition", cid, None, cond, False))
+        add_entity("condition", cond.get("id", ""), None, cond, False)
 
     for amd in ver.get("amendments") or []:
-        aid = amd.get("id", "")
-        entities.append(("amendment", aid, "Amendment Details", amd, False))
+        is_ph = has_placeholder_code_recursive(amd, placeholders)
+        add_entity("amendment", amd.get("id", ""), "Amendment Details", amd, is_ph)
 
     for obj in sd.get("objectives") or []:
+        if obj.get("id"):
+            add_entity("objective", obj["id"], "3.1", obj, is_placeholder_code(obj.get("level"), placeholders))
         for ep in obj.get("endpoints") or []:
-            ep_id = ep.get("id", "")
-            entities.append(("endpoint", ep_id, "3.1", ep, is_placeholder_code(ep.get("level"), placeholders)))
+            ep_ph = is_placeholder_code(ep.get("level"), placeholders)
+            add_entity("endpoint", ep.get("id", ""), "3.1", ep, ep_ph)
 
-    for arm in sd.get("arms") or []:
-        entities.append(("arm", arm.get("id", ""), "4.1", arm, is_placeholder_code(arm.get("type"), placeholders)))
+    for collection_key, entity_type, section in (
+        ("arms", "arm", "4.1"),
+        ("epochs", "epoch", "4.1"),
+        ("elements", "element", "4.1"),
+        ("studyCells", "study_cell", "4.1"),
+        ("estimands", "estimand", "3.1"),
+        ("analysisPopulations", "analysis_population", "10.2"),
+        ("indications", "indication", "2.1"),
+    ):
+        for item in sd.get(collection_key) or []:
+            if isinstance(item, dict) and item.get("id"):
+                add_entity(entity_type, item["id"], section, item, has_placeholder_code_recursive(item, placeholders))
 
-    for epoch in sd.get("epochs") or []:
-        is_ph = is_placeholder_code(epoch.get("type"), placeholders)
-        entities.append(("epoch", epoch.get("id", ""), "4.1", epoch, is_ph))
+    for collection_key, entity_type in (
+        ("studyInterventions", "study_intervention"),
+        ("administrableProducts", "administrable_product"),
+        ("organizations", "organization"),
+        ("roles", "role"),
+        ("abbreviations", "abbreviation"),
+    ):
+        for item in ver.get(collection_key) or []:
+            if isinstance(item, dict) and item.get("id"):
+                add_entity(entity_type, item["id"], None, item, has_placeholder_code_recursive(item, placeholders))
 
     narrative_sections: list[ParsedNarrativeSection] = []
+    seen_sections: set[str] = set()
     for nci in ver.get("narrativeContentItems") or []:
         raw_name = str(nci.get("name") or nci.get("id") or "")
-        m_sec = _SECTION_NUM_RE.search(raw_name)
+        m_sec = _SECTION_NUM_RE.match(raw_name.strip())
         section_id = m_sec.group(1) if m_sec else str(nci.get("id") or raw_name)
+        if section_id in seen_sections:
+            fallback_id = str(nci.get("id") or raw_name)
+            warnings.append(f"Section ID collision for {section_id!r}; storing duplicate under {fallback_id!r}.")
+            section_id = fallback_id
+        seen_sections.add(section_id)
         raw_html = str(nci.get("text") or "")
         narrative_sections.append(
             ParsedNarrativeSection(
@@ -427,6 +513,14 @@ def parse_usdm_dict(
 
     if input_mode == "B":
         warnings.append("No .docx uploaded — §9.2 reporting table and SoA footnotes unavailable.")
+
+    add_entity(
+        "visit_schedule",
+        "canonical",
+        "1.3",
+        {"visit_schedule": visit_schedule.model_dump(mode="json"), "warnings": warnings},
+        False,
+    )
 
     return ParsedProtocol(
         study_id=study_id,
@@ -446,21 +540,34 @@ def parse_usdm_dict(
 
 
 def parse_usdm_file(
-    json_path: Path,
+    json_path: Path | str,
     *,
     base_dir: Path | None = None,
     config: TrialForgeConfig | None = None,
     input_mode: Literal["A", "B", "C"] = "B",
 ) -> ParsedProtocol:
     """Safely read and parse a USDM v4 JSON file from disk."""
-    if base_dir is not None:
-        assert_safe_path(json_path, base_dir=base_dir)
-    else:
-        assert_safe_path(json_path.name)
-    doc = json.loads(json_path.read_text(encoding="utf-8"))
+    cfg = config or get_config()
+    path = Path(json_path)
+    assert_safe_path(path, base_dir=base_dir)
+
+    allowed_exts = {e.lower() for e in cfg.uploads.allowed_extensions}
+    if path.suffix.lower() not in allowed_exts or path.suffix.lower() != ".json":
+        raise SecurityError(f"Unsupported USDM file extension {path.suffix!r}")
+    if not path.is_file():
+        raise FileNotFoundError(f"USDM JSON file not found: {path}")
+    max_bytes = cfg.uploads.max_json_mb * _BYTES_PER_MB
+    if path.stat().st_size > max_bytes:
+        raise SecurityError(f"USDM JSON exceeds {cfg.uploads.max_json_mb} MB limit")
+
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
+        raise ValueError(f"Invalid USDM JSON file {path.name}: {exc}") from exc
+
     if not isinstance(doc, dict):
-        raise ValueError(f"USDM JSON root must be an object: {json_path}")
-    return parse_usdm_dict(doc, config=config, input_mode=input_mode)
+        raise ValueError(f"USDM JSON root must be an object: {path}")
+    return parse_usdm_dict(doc, config=cfg, input_mode=input_mode)
 
 
 def persist_parsed_protocol(db_path: Path, parsed: ParsedProtocol) -> None:
@@ -474,11 +581,11 @@ def persist_parsed_protocol(db_path: Path, parsed: ParsedProtocol) -> None:
                 INSERT INTO studies (study_id, title, phase, therapeutic_area, blinding_schema, anchor_day)
                 VALUES (?, ?, ?, ?, ?, ?)
                 ON CONFLICT(study_id) DO UPDATE SET
-                    title = excluded.title,
-                    phase = excluded.phase,
-                    therapeutic_area = excluded.therapeutic_area,
-                    blinding_schema = excluded.blinding_schema,
-                    anchor_day = excluded.anchor_day
+                    title = COALESCE(studies.title, excluded.title),
+                    phase = COALESCE(studies.phase, excluded.phase),
+                    therapeutic_area = COALESCE(studies.therapeutic_area, excluded.therapeutic_area),
+                    blinding_schema = COALESCE(studies.blinding_schema, excluded.blinding_schema),
+                    anchor_day = COALESCE(studies.anchor_day, excluded.anchor_day)
                 """,
                 (
                     parsed.study_id,
@@ -494,7 +601,10 @@ def persist_parsed_protocol(db_path: Path, parsed: ParsedProtocol) -> None:
                 INSERT INTO protocol_versions (study_id, version_id, input_mode)
                 VALUES (?, ?, ?)
                 ON CONFLICT(study_id, version_id) DO UPDATE SET
-                    input_mode = excluded.input_mode
+                    input_mode = CASE
+                        WHEN protocol_versions.input_mode = 'A' THEN 'A'
+                        ELSE excluded.input_mode
+                    END
                 """,
                 (parsed.study_id, parsed.version_id, parsed.input_mode),
             )
