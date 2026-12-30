@@ -3,15 +3,16 @@
 from __future__ import annotations
 
 import io
-import re
+import stat
+import xml.parsers.expat as expat
 import zipfile
+import zlib
 from pathlib import Path
 
 from app.config import TrialForgeConfig, get_config
 from app.core.security import SecurityError, assert_safe_path, assert_safe_zip_member
 
 _BYTES_PER_MB = 1024 * 1024
-_FORBIDDEN_XML_RE = re.compile(rb"<!\s*(DOCTYPE|ENTITY)\b", re.IGNORECASE)
 _CHUNK_SIZE = 65_536
 _ALLOWED_MIME_TYPES: dict[str, set[str]] = {
     ".json": {"application/json", "text/json", "text/plain", "application/octet-stream"},
@@ -21,6 +22,27 @@ _ALLOWED_MIME_TYPES: dict[str, set[str]] = {
         "application/octet-stream",
     },
 }
+
+
+def _scan_xml_no_dtd(xml_bytes: bytes, member_name: str) -> None:
+    """Parse XML with stdlib expat to block DOCTYPE/ENTITY across UTF-8/UTF-16/UTF-32."""
+    parser = expat.ParserCreate()
+
+    def _reject_doctype(*_args: object) -> None:
+        raise SecurityError(f"Blocked forbidden XML DOCTYPE declaration in {member_name}")
+
+    def _reject_entity(*_args: object) -> None:
+        raise SecurityError(f"Blocked forbidden XML ENTITY declaration in {member_name}")
+
+    parser.StartDoctypeDeclHandler = _reject_doctype
+    parser.EntityDeclHandler = _reject_entity
+    parser.UnparsedEntityDeclHandler = _reject_entity
+    try:
+        parser.Parse(xml_bytes, True)
+    except SecurityError:
+        raise
+    except (expat.ExpatError, ValueError) as exc:
+        raise SecurityError(f"Blocked invalid or unsupported XML in {member_name}: {exc}") from exc
 
 
 def validate_upload_metadata(
@@ -33,6 +55,9 @@ def validate_upload_metadata(
     """Validate upload filename, extension, optional MIME type, and compressed size cap."""
     cfg = config or get_config()
     assert_safe_path(filename, base_dir=None)
+
+    if size_bytes <= 0:
+        raise SecurityError(f"Upload file must be non-empty: {size_bytes} bytes")
 
     ext = Path(filename).suffix.lower()
     allowed = {e.lower() for e in cfg.uploads.allowed_extensions}
@@ -52,18 +77,19 @@ def validate_upload_metadata(
 
 
 def validate_docx_bytes(payload: bytes, *, config: TrialForgeConfig | None = None) -> None:
-    """Check DOCX zip entry cap, streaming decompression ratio, and reject XXE/DTD XML."""
+    """Check DOCX zip hygiene, streaming decompression ratio, and reject XXE/DTD XML."""
     cfg = config or get_config()
     max_entries = cfg.uploads.max_zip_entries
     max_ratio = cfg.uploads.max_zip_ratio
-    max_uncompressed = max(1, int(len(payload) * max_ratio))
+    # 1 MiB floor avoids false positives on tiny legitimate Word docs with repetitive XML styles.
+    max_uncompressed = max(_BYTES_PER_MB, int(len(payload) * max_ratio))
 
     if len(payload) > cfg.uploads.max_docx_mb * _BYTES_PER_MB:
         raise SecurityError(f"DOCX exceeds {cfg.uploads.max_docx_mb} MB limit: {len(payload)} bytes")
 
     try:
         zf = zipfile.ZipFile(io.BytesIO(payload), "r")
-    except zipfile.BadZipFile as exc:
+    except (zipfile.BadZipFile, OSError) as exc:
         raise SecurityError("Invalid DOCX archive (not a readable zip file)") from exc
 
     with zf:
@@ -71,28 +97,50 @@ def validate_docx_bytes(payload: bytes, *, config: TrialForgeConfig | None = Non
         if len(infos) > max_entries:
             raise SecurityError(f"DOCX zip exceeds max entry count ({max_entries}): {len(infos)}")
 
+        seen_names: set[str] = set()
         total_uncompressed = 0
         for info in infos:
+            if not info.filename:
+                raise SecurityError("Blocked empty archive member name in DOCX")
             assert_safe_zip_member(info.filename)
+
+            if info.flag_bits & 0x1:
+                raise SecurityError(f"Blocked encrypted archive member in DOCX: {info.filename}")
+
+            mode = info.external_attr >> 16
+            ftype = stat.S_IFMT(mode)
+            if ftype == stat.S_IFLNK:
+                raise SecurityError(f"Blocked symlink entry in DOCX: {info.filename}")
+            if ftype and ftype not in (stat.S_IFREG, stat.S_IFDIR):
+                raise SecurityError(f"Blocked non-regular entry in DOCX: {info.filename}")
+
+            norm_name = info.filename.replace("\\", "/")
+            if norm_name in seen_names:
+                raise SecurityError(f"Blocked duplicate archive member in DOCX: {info.filename}")
+            seen_names.add(norm_name)
+
             if info.is_dir():
                 continue
-            low = info.filename.lower()
-            is_xml = low.endswith((".xml", ".rels"))
-            tail = b""
-            with zf.open(info, "r") as stream:
-                while True:
-                    chunk = stream.read(_CHUNK_SIZE)
-                    if not chunk:
-                        break
-                    total_uncompressed += len(chunk)
-                    if total_uncompressed > max_uncompressed:
-                        raise SecurityError(
-                            f"DOCX zip decompression ratio exceeds {max_ratio}x limit"
-                        )
-                    if is_xml:
-                        window = tail + chunk
-                        if _FORBIDDEN_XML_RE.search(window):
+
+            is_xml = info.filename.lower().endswith((".xml", ".rels"))
+            xml_chunks: list[bytes] = []
+            try:
+                with zf.open(info, "r") as stream:
+                    while True:
+                        chunk = stream.read(_CHUNK_SIZE)
+                        if not chunk:
+                            break
+                        total_uncompressed += len(chunk)
+                        if total_uncompressed > max_uncompressed:
                             raise SecurityError(
-                                f"Blocked forbidden XML declaration (DOCTYPE/ENTITY) in {info.filename}"
+                                f"DOCX zip decompression ratio exceeds {max_ratio}x limit"
                             )
-                        tail = window[-32:]
+                        if is_xml:
+                            xml_chunks.append(chunk)
+            except SecurityError:
+                raise
+            except (zipfile.BadZipFile, zlib.error, RuntimeError, NotImplementedError, EOFError) as exc:
+                raise SecurityError(f"Corrupt or unreadable DOCX member {info.filename}: {exc}") from exc
+
+            if is_xml:
+                _scan_xml_no_dtd(b"".join(xml_chunks), info.filename)

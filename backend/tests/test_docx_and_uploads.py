@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import io
+import stat
 import zipfile
 from pathlib import Path
 
 import pytest
+from docx import Document
 
 from app.config import DEFAULT_CONFIG_PATH, load_config
-from app.core.ingest.docx_parser import parse_docx_file, persist_docx_sections
+from app.core.ingest.docx_parser import parse_docx_bytes, parse_docx_file, persist_docx_sections
 from app.core.ingest.upload_guards import validate_docx_bytes, validate_upload_metadata
 from app.core.security import SecurityError
 from app.db.database import connect, init_db
@@ -26,12 +28,53 @@ def _make_zip_bytes(entries: dict[str, bytes]) -> bytes:
     return buf.getvalue()
 
 
+def _make_synthetic_docx_bytes() -> bytes:
+    doc = Document()
+    title_tbl = doc.add_table(rows=2, cols=2)
+    title_tbl.rows[0].cells[0].text = "item"
+    title_tbl.rows[0].cells[1].text = "entry"
+    title_tbl.rows[1].cells[0].text = "Original Protocol:"
+    title_tbl.rows[1].cells[1].text = "No"
+
+    amd_tbl = doc.add_table(rows=2, cols=4)
+    for i, h in enumerate(["Change", "Description", "Rationale", "Sections affected"]):
+        amd_tbl.rows[0].cells[i].text = h
+    amd_tbl.rows[1].cells[0].text = "C1"
+    amd_tbl.rows[1].cells[1].text = "Add V2A"
+    amd_tbl.rows[1].cells[2].text = "Safety"
+    amd_tbl.rows[1].cells[3].text = "1.3"
+
+    doc.add_heading("1.3 Schedule of Activities", level=2)
+    soa = doc.add_table(rows=2, cols=2)
+    soa.rows[0].cells[0].text = "Activity"
+    soa.rows[0].cells[1].text = "V2A W1"
+    soa.rows[1].cells[0].text = "Potassium"
+    soa.rows[1].cells[1].text = "X"
+    doc.add_paragraph("Notes: (a) Screening note; (e) Fasting note.")
+
+    doc.add_heading("9.2 Reporting", level=2)
+    ae = doc.add_table(rows=2, cols=2)
+    ae.rows[0].cells[0].text = "Event Type"
+    ae.rows[0].cells[1].text = "Reportable Period Start"
+    ae.rows[1].cells[0].text = "SAE"
+    ae.rows[1].cells[1].text = "ICF"
+
+    doc.add_heading("1.3 Schedule of Activities", level=2)
+    doc.add_paragraph("Extra duplicate section text")
+
+    buf = io.BytesIO()
+    doc.save(buf)
+    return buf.getvalue()
+
+
 def test_upload_metadata_guards(tmp_path: Path) -> None:
     cfg = load_config(DEFAULT_CONFIG_PATH, env={}, dotenv_path=tmp_path / "none.env")
 
     assert validate_upload_metadata("study.json", 1024, content_type="application/json", config=cfg) == ".json"
     assert validate_upload_metadata("study.docx", 2048, config=cfg) == ".docx"
 
+    with pytest.raises(SecurityError):
+        validate_upload_metadata("study.docx", 0, config=cfg)
     with pytest.raises(SecurityError):
         validate_upload_metadata("evil.exe", 100, config=cfg)
     with pytest.raises(SecurityError):
@@ -46,22 +89,85 @@ def test_upload_metadata_guards(tmp_path: Path) -> None:
         validate_upload_metadata("../escape.json", 100, config=cfg)
 
 
-def test_docx_xml_and_zip_guards(tmp_path: Path) -> None:
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-16", "utf-16-le", "utf-32"])
+def test_docx_xml_blocks_dtd_across_encodings(tmp_path: Path, encoding: str) -> None:
+    cfg = load_config(DEFAULT_CONFIG_PATH, env={}, dotenv_path=tmp_path / "none.env")
+    xml = '<?xml version="1.0"?><!DOCTYPE foo [<!ENTITY xxe "boom">]><d/>'.encode(encoding)
+    with pytest.raises(SecurityError):
+        validate_docx_bytes(_make_zip_bytes({"word/document.xml": xml}), config=cfg)
+
+
+def test_docx_zip_hygiene_and_corruption_guards(tmp_path: Path) -> None:
     cfg = load_config(DEFAULT_CONFIG_PATH, env={}, dotenv_path=tmp_path / "none.env")
 
-    xxe = _make_zip_bytes(
-        {"word/document.xml": b'<?xml version="1.0"?><!DOCTYPE foo [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><d/>'}
-    )
-    with pytest.raises(SecurityError, match="DOCTYPE/ENTITY"):
-        validate_docx_bytes(xxe, config=cfg)
-
-    bomb = _make_zip_bytes({"word/document.xml": b"A" * (512 * 1024)})
+    bomb = _make_zip_bytes({"word/document.xml": b"A" * (2 * 1024 * 1024)})
     with pytest.raises(SecurityError, match="decompression ratio"):
         validate_docx_bytes(bomb, config=cfg)
 
     too_many = _make_zip_bytes({f"word/p{i}.xml": b"<x/>" for i in range(cfg.uploads.max_zip_entries + 1)})
     with pytest.raises(SecurityError, match="max entry count"):
         validate_docx_bytes(too_many, config=cfg)
+
+    dup_buf = io.BytesIO()
+    with zipfile.ZipFile(dup_buf, "w") as zf:
+        zf.writestr("word/document.xml", b"<a/>")
+        zf.writestr("word/document.xml", b"<b/>")
+    with pytest.raises(SecurityError, match="duplicate"):
+        validate_docx_bytes(dup_buf.getvalue(), config=cfg)
+
+    sym_buf = io.BytesIO()
+    with zipfile.ZipFile(sym_buf, "w") as zf:
+        zi = zipfile.ZipInfo("word/link.xml")
+        zi.external_attr = (stat.S_IFLNK | 0o777) << 16
+        zf.writestr(zi, b"../outside")
+    with pytest.raises(SecurityError, match="symlink"):
+        validate_docx_bytes(sym_buf.getvalue(), config=cfg)
+
+    # Set general-purpose bit 0 (encrypted) directly in local + central headers since writestr clears it.
+    enc_raw = bytearray(_make_zip_bytes({"word/secret.xml": b"<x/>"}))
+    lh = enc_raw.index(b"PK\x03\x04")
+    ch = enc_raw.index(b"PK\x01\x02")
+    enc_raw[lh + 6] |= 0x01
+    enc_raw[ch + 8] |= 0x01
+    with pytest.raises(SecurityError, match="encrypted"):
+        validate_docx_bytes(bytes(enc_raw), config=cfg)
+
+    not_docx = _make_zip_bytes({"hello.txt": b"not a docx"})
+    with pytest.raises(SecurityError, match="Invalid DOCX package"):
+        parse_docx_bytes(not_docx, filename="fake.docx", config=cfg)
+
+
+def test_parse_synthetic_docx_tables_footnotes_and_security(tmp_path: Path) -> None:
+    cfg = load_config(DEFAULT_CONFIG_PATH, env={}, dotenv_path=tmp_path / "none.env")
+    parsed = parse_docx_bytes(_make_synthetic_docx_bytes(), filename="syn.docx", config=cfg)
+
+    assert parsed.title_metadata == {"Original Protocol": "No"}
+    assert len(parsed.amendment_details) == 1
+    assert len(parsed.ae_reporting_table) == 1
+    assert parsed.soa_footnotes["a"] == "Screening note"
+    assert parsed.soa_footnotes["e"] == "Fasting note."
+    assert "V2A W1" in parsed.docx_sections["1.3"]
+    assert "Potassium | X" in parsed.docx_sections["1.3"]
+    assert "Extra duplicate section text" in parsed.docx_sections["1.3"]
+    assert "SAE | ICF" in parsed.docx_sections["9.2"]
+
+    with pytest.raises(SecurityError):
+        parse_docx_file(Path("/tmp/Organiser Only/protocol.docx"), base_dir=None, config=cfg)
+    with pytest.raises(SecurityError):
+        parse_docx_file(Path("../../outside/protocol.docx"), base_dir=None, config=cfg)
+
+    db_path = tmp_path / "syn.db"
+    init_db(db_path)
+    conn = connect(db_path)
+    try:
+        conn.execute("INSERT INTO studies (study_id) VALUES ('SYN-1')")
+        conn.execute("INSERT INTO protocol_versions (study_id, version_id, input_mode) VALUES ('SYN-1', '1.0', 'A')")
+        conn.commit()
+    finally:
+        conn.close()
+
+    count = persist_docx_sections(db_path, "SYN-1", "1.0", parsed)
+    assert count == len(parsed.docx_sections)
 
 
 def test_parse_all_seven_ps03_docx_when_present(tmp_path: Path) -> None:
@@ -75,9 +181,11 @@ def test_parse_all_seven_ps03_docx_when_present(tmp_path: Path) -> None:
     for fp in files:
         parsed = parse_docx_file(fp, base_dir=PROTO_DIR, config=cfg)
         assert parsed.title_metadata, f"Missing title metadata in {fp.name}"
-        assert parsed.ae_reporting_table, f"Missing §9.2 AE reporting table in {fp.name}"
+        assert len(parsed.ae_reporting_table) == 5, f"Expected 5 §9.2 event types in {fp.name}"
         assert "1.3" in parsed.docx_sections
-        assert "9.2.4" in parsed.docx_sections or "9.2" in parsed.docx_sections
+        assert "9.2" in parsed.docx_sections
+        assert "|" in parsed.docx_sections["9.2"]
+        assert "|" in parsed.docx_sections["12.4"]
 
     card1 = parse_docx_file(PROTO_DIR / "CARD-501_Protocol_V1.0_ICH-M11.docx", base_dir=PROTO_DIR, config=cfg)
     card2 = parse_docx_file(
@@ -85,27 +193,6 @@ def test_parse_all_seven_ps03_docx_when_present(tmp_path: Path) -> None:
     )
     assert card1.amendment_details == []
     assert len(card2.amendment_details) == 6
+    assert "V2A W1" in card2.docx_sections["1.3"]
     assert "e" in card2.soa_footnotes
     assert card1.soa_footnotes.get("e") == card2.soa_footnotes.get("e")
-
-    # Persist docx sections into SQLite
-    db_path = tmp_path / "docx.db"
-    init_db(db_path)
-    conn = connect(db_path)
-    try:
-        conn.execute("INSERT INTO studies (study_id) VALUES ('CARD-501')")
-        conn.execute("INSERT INTO protocol_versions (study_id, version_id, input_mode) VALUES ('CARD-501', '2.0', 'A')")
-        conn.commit()
-    finally:
-        conn.close()
-
-    count = persist_docx_sections(db_path, "CARD-501", "2.0", card2)
-    assert count == len(card2.docx_sections)
-    conn = connect(db_path)
-    try:
-        stored = conn.execute(
-            "SELECT COUNT(*) FROM narrative_sections WHERE study_id='CARD-501' AND version_id='2.0' AND source='docx'"
-        ).fetchone()[0]
-    finally:
-        conn.close()
-    assert stored == count
