@@ -123,13 +123,21 @@ def test_prepare_data_extracts_only_allow_listed_files(tmp_path: Path) -> None:
         assert "organizer" not in low
         assert "traceability" not in low
 
-    raw_manifest = (out_dir / "manifest.json").read_text(encoding="utf-8")
+    manifest_path = out_dir / "manifest.json"
+    assert stat.S_IMODE(out_dir.stat().st_mode) == 0o755
+    for d in out_dir.rglob("*"):
+        if d.is_dir():
+            assert stat.S_IMODE(d.stat().st_mode) == 0o755
+    assert stat.S_IMODE(manifest_path.stat().st_mode) == 0o644
+    raw_manifest = manifest_path.read_text(encoding="utf-8")
     assert "organiser" not in raw_manifest.lower()
     assert "organizer" not in raw_manifest.lower()
     loaded = json.loads(raw_manifest)
     assert loaded["extracted_count"] == 30
     for entry in loaded["files"]:
-        file_bytes = (out_dir / entry["output_path"]).read_bytes()
+        file_path = out_dir / entry["output_path"]
+        assert stat.S_IMODE(file_path.stat().st_mode) == 0o644
+        file_bytes = file_path.read_bytes()
         assert len(file_bytes) == entry["size_bytes"]
         assert hashlib.sha256(file_bytes).hexdigest() == entry["sha256"]
 
@@ -202,6 +210,22 @@ def test_ignore_files_cover_nested_and_case_variants() -> None:
     assert "**/*[Ll][Ii][Bb][Rr][Aa][Rr][Yy]*[Tt][Rr][Aa][Cc][Ee][Aa][Bb][Ii][Ll][Ii][Tt][Yy]*" in dockerignore
     assert "**/*.db" in dockerignore
     assert "**/.env" in dockerignore
+    dockerignore_lines = [
+        s for line in dockerignore.splitlines() if (s := line.strip()) and not s.startswith("#")
+    ]
+    assert "data/" in dockerignore_lines
+    expected_zip = (
+        "!materials/ps03/"
+        "NEST3-PS-03_AI-Powered_Study_Build_from_Digital_Protocol_to_CRF_and_SDTM_files.zip"
+    )
+    assert dockerignore_lines[:4] == [
+        "materials/*",
+        "!materials/ps03",
+        "materials/ps03/*",
+        expected_zip,
+    ]
+    all_negations = [line for line in dockerignore_lines if line.startswith("!")]
+    assert all_negations == ["!materials/ps03", expected_zip]
 
     for sample in (
         "organiser_only.xlsx",

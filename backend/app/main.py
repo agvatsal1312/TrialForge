@@ -49,8 +49,8 @@ def create_app() -> FastAPI:
     @app.get("/api/v1/health")
     def health() -> JSONResponse:
         db_ok = False
-        if db_path.is_file():
-            try:
+        try:
+            if db_path.is_file():
                 conn = connect(db_path)
                 try:
                     row = conn.execute(
@@ -59,16 +59,25 @@ def create_app() -> FastAPI:
                     db_ok = row is not None
                 finally:
                     conn.close()
-            except (sqlite3.Error, OSError):
-                logger.exception("Health check failed for database %s", db_path)
-                db_ok = False
+        except (sqlite3.Error, OSError):
+            logger.exception("Health check failed for database %s", db_path)
+            db_ok = False
+
+        manifest_path = data_dir / "manifest.json"
+        dataset_present = False
+        try:
+            if manifest_path.is_file():
+                with manifest_path.open("rb"):
+                    dataset_present = True
+        except OSError:
+            dataset_present = False
 
         payload = {
             "status": "ok" if db_ok else "degraded",
             "db_ok": db_ok,
             "config_hash": cfg.config_hash(),
             "llm_mode": cfg.llm.mode,
-            "dataset_present": (data_dir / "manifest.json").is_file(),
+            "dataset_present": dataset_present,
         }
         return JSONResponse(status_code=200 if db_ok else 503, content=payload)
 

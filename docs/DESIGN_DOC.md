@@ -44,10 +44,10 @@ flowchart LR
     VER["Post-Run Verifier & Cross-Artifact VER-01..09"]
     EXP["Formula-Safe XLSX / ZIP Exporter"]
     DB[("SQLite WAL (/data/trialforge.db)\n+ lineage_edges + diff_links + audit_events")]
-    CACHE[("golden_cache (RO) / runtime_cache (RW)")]
+    CACHE[("runtime_cache (/data/cache, ephemeral)")]
   end
 
-  LLM["External LLM API (optional)\nLLM_MODE=live|cached|off"]
+  LLM["External LLM API (optional)\nLLM_MODE=live|off (backend-only)"]
 
   UI <-->|HTTP JSON| API
   API --> ING --> DB
@@ -66,13 +66,13 @@ flowchart LR
 
 | ID | Decision | Rationale |
 |---|---|---|
-| **D1.1** | **Single modular monolith container** (`FastAPI` serving `/api/v1/*` + compiled React/Vite `/dist`). | Zero CORS/service-mesh headaches for judges; single `docker compose up` on port `8000`. |
+| **D1.1** | **Single modular monolith container** (`FastAPI` serving `/api/v1/*` + compiled React/Vite `/dist`). | Zero CORS/service-mesh headaches for judges; single `docker compose up` on port `8000` (honors `${PORT:-8000}` on Render). |
 | **D1.2** | **Backend stack:** Python 3.12, `FastAPI`, `Pydantic v2`, `openpyxl`, `python-docx`, stdlib (`sqlite3`, `zipfile`, `xml.etree`, `hashlib`, `re`). Zero-dep XML safety check rejects `<!DOCTYPE`/`<!ENTITY` rather than adding `defusedxml`. | Minimal dependency surface, fast Docker builds, zero native compile failures. |
 | **D1.3** | **Frontend stack:** React + Vite + TypeScript. | Strong typing against `/api/v1/*` schemas; fast static build bundled into the Python image. |
 | **D1.4** | **SQLite WAL + `lineage_edges` + in-memory hybrid search.** No Neo4j, no Qdrant/Chroma, no Redis/Celery. | Scale is ~1.5k–3k nodes / ~4k–8k edges per study and 7,123 Library rows. SQLite `WITH RECURSIVE` CTE handles traversal in milliseconds; in-memory BM25/TF-IDF + structured features handles matching cleanly. |
 | **D1.5** | **Single `config/trialforge.yaml` + `.env` overrides.** | Enforces `AGENTS.md` §12 (no hardcoded thresholds, TA maps, filenames, or model profiles). |
-| **D1.6** | **Multi-provider thin HTTP LLM adapter** with `LLM_MODE=live\|cached\|off`. | Supports OpenAI/Anthropic/Gemini/local endpoints via config; `cached` enables zero-API-key Docker judging; `off` runs fully deterministic. |
-| **D1.7** | **Multi-stage `Dockerfile`** (`node:22-alpine` → `python:3.12-slim`), non-root `appuser`, single `docker-compose.yml` service on `8000:8000`, **pre-bundled sanitized PS-03 dataset** built via allow-list `scripts/prepare_data.py`. | Reproducible offline grading; `.dockerignore` and allow-list extractor guarantee zero organiser-only bytes enter the image. |
+| **D1.6** | **Multi-provider thin HTTP LLM adapter** with `LLM_MODE=live\|off` (backend-controlled, default `off`). | Supports OpenAI/Anthropic/Gemini/local endpoints via config; `live` runs real AI with no pre-recorded git cache; `off` runs fully deterministic when no API key is set. |
+| **D1.7** | **Multi-stage `Dockerfile`** (`node:22-alpine` + throwaway `data-prep` → `python:3.12-slim`), non-root `appuser`, single `docker-compose.yml` service on `8000:8000`, **pre-bundled sanitized PS-03 dataset** extracted in `data-prep` via allow-list `scripts/prepare_data.py`. | Reproducible offline & Render builds; raw zip never enters the final runtime image, and `${PORT:-8000}` works locally and on Render. |
 | **D1.8** | **No login wall for hackathon prototype.** Single `get_current_actor()` FastAPI dependency reads `X-TrialForge-Persona` (validated against canonical enum). | Minimizes reviewer friction while preserving a single seam for future SSO/RBAC swap. |
 
 ### Proposed Repository Layout
@@ -98,7 +98,6 @@ TrialForge/
 │   └── tests/                   # Unit, round-trip, chaos fixtures, anti-leak
 ├── frontend/                    # React + Vite + TypeScript app
 ├── config/trialforge.yaml       # All thresholds, TA maps, regexes, model profiles
-├── golden_cache/                # Read-only pinned LLM responses for cached mode
 ├── scripts/prepare_data.py      # Allow-list + SHA-256 PS-03 sanitizer
 ├── docs/                        # PRODUCT_BLUEPRINT.md, WIREFRAMES.md, DESIGN_DOC.md
 ├── .gitignore
@@ -277,10 +276,9 @@ Runs in Python **before** persistence or API return:
 ### D3.5 — Security, Prompt-Injection & `LLM_MODE` Caching
 - **Per-run random nonce delimiters:** Wrap **all** untrusted text (including DB artifact rows and `narrativeContentItems`) in `<untrusted_data_{nonce}>...</untrusted_data_{nonce}>`; strip matching `</untrusted_data` (case-insensitive) and HTML tags before insertion.
 - **Stable `input_hash`:** SHA-256 of canonical sorted JSON of **business keys only** (`study_id`, `version_id`, `compare_version_id`, `compare_study_id`, sorted `entity_ids`, `change_request_json`, normalized text, `config_hash`) — zero row IDs, UUIDs, or timestamps.
-- **`golden_cache/` vs `runtime_cache/`:** `golden_cache/` is committed and **read-only** in Docker; `runtime_cache/` lives in `/data/cache/`.
-  - `live`: calls API, caches to `runtime_cache/`.
-  - `cached`: zero API keys; exact hit for pipeline agents + normalized preset IDs for demo `ask_ai`/`R12`; misses fall back cleanly (SQL/keyword search for `ask_ai`; structured-diff-only for `impact_narrator`) with explicit `cache_miss: true`.
-  - `off`: deterministic-only + SQL search fallback; UI displays `"AI enrichment disabled"`.
+- **`LLM_MODE=live|off` (backend-controlled only, default `off`):**
+  - `live`: calls the configured LLM API live and optionally stores ephemeral session cache under `runtime_cache` (`/data/cache/`, never committed to git). No pre-recorded responses are shipped or replayed to judges.
+  - `off`: deterministic-only + SQL/keyword search fallback for `ask_ai`; UI displays `"AI enrichment disabled"` (read-only mode badge).
 - **Transparency metadata:** Every AI-derived API response attaches `{origin, agent_run_id, mode, model, prompt_version, disclaimer: "Draft for qualified human review"}`.
 
 ---
@@ -302,7 +300,7 @@ Hard TA blocking caused verified false negatives (`MAL-203` needs `Hematology` `
 ### D4.2 — Hybrid Matching Engine & Classification
 - **Exact pre-pass:** Unicode-normalized name/label/keywords/CDASH, dynamic `C17649` ignored.
 - **BC matching:** Do **not** depend on exact `proposedTestCode` (only 40–69% populated; diverges e.g. `CPEPTIDE`↔`CPEP`, `BNPPRONT`↔`NTPROBNP`, `TROPONT`↔`TROPHS`). Use lexical/synonym + acronym normalization; emit `Reused with modification` when `specimen` (`Serum` vs `Plasma`) or `unit` differs.
-- **Hybrid score (`0.0–1.0`):** Lexical BM25/TF-IDF + structured bonus (`targetSdtmDomain`, `specimen`, `unit`, `dataSource`, `IsLog`) + optional live embedding cosine. **Active weights renormalize dynamically** when embeddings are unavailable (`cached`/`off`).
+- **Hybrid score (`0.0–1.0`):** Lexical BM25/TF-IDF + structured bonus (`targetSdtmDomain`, `specimen`, `unit`, `dataSource`, `IsLog`) + optional live embedding cosine. **Active weights renormalize dynamically** when embeddings are unavailable (`off`).
 - **Per-entity thresholds** (`form`, `field`, `dta_bc`, `dmp_item`, `edit_check`) in `config/trialforge.yaml`, calibrated against a non-organiser manual sample (~15–20 public pairs):
   - `>= T_REUSE` and zero structural deltas → **`Reused`**
   - `>= T_MODIFY` (or exact match with delta) → **`Reused with modification`** (+ `diff_from_library_json`)
@@ -364,9 +362,9 @@ flowchart TD
 > Verified via `git ls-files` and `unzip -l` (filename/size metadata only): `materials/ps03/NEST3-PS-03_..._files.zip` (commit `602a527`) contains `Protocols/Protocols/NEST 3.0 Digital Protocols - Library Traceability (Organiser Only).xlsx` (`156,066` bytes).
 - `scripts/prepare_data.py` uses an **explicit filename + SHA-256 allow-list** (never `extractall()`) and hard-fails on any denied name/hash.
 - `.gitignore` excludes extracted scratch, `.agents/`, `/data/`, `.env`, `*.db*`.
-- `.dockerignore` excludes `materials/`, `.git/`, `*.db*`, `scratch/`, `.env`, `.agents/`.
+- `.dockerignore` blocks `materials/*` except the single raw PS-03 zip fed **only** to the throwaway `data-prep` Docker stage; `.git/`, `*.db*`, `scratch/`, `.env`, `.agents/` stay excluded.
 - Runtime loader raises `SecurityError` on any denied path/substring/hash.
-- CI scans `backend/`, `frontend/`, `tests/`, `scripts/`, `config/`, `golden_cache/`, `data/`, `evals/`, `__pycache__`, and Docker image layers (plus `unzip -l` on any zip inside the image), allowing only doc exclusion notes in `AGENTS.md`/`docs/`.
+- CI validates `scripts/prepare_data.py` output, scans `/app` and `/data` inside the Docker image (as root, including `*.zip`), verifies non-root `appuser` can read `manifest.json` and all 30 files while failing to write under `/app/data/ps03`, and runs health smoke checks. Full Docker layer tarball `unzip -l` checks are deferred until packaging hardening (Issue #35).
 
 ---
 
@@ -480,10 +478,10 @@ Strict CORS allow-list (same-origin prod, localhost dev).
 - **Citation faithfulness:** `100%` of surfaced `ask_ai` citations must survive the Post-Run Verifier.
 
 ### D7.3 — CI & Docker Smoke Test Checklist
-- **CI (`.github/workflows/ci.yml`):** `ruff` + `tsc --noEmit` + `vite build` + `pytest` (`backend/core/ ≥ 85%`) + anti-leak scan (runtime, `tests/`, `evals/`, Docker layers + `unzip -l`) + `docker build` + **two smokes:** `LLM_MODE=cached` (**assert 100% `golden_cache/` hit rate!**) and `LLM_MODE=off` (deterministic).
+- **CI (`.github/workflows/ci.yml`):** `ruff` + `tsc --noEmit` + `vite build` + `pytest` + data-prep/image anti-leak scan (as root, incl. `*.zip`) + non-root `appuser` read/read-only check on `/app/data/ps03` + default `LLM_MODE=off` and `PORT=10000` Docker smokes. Full layer tarball `unzip -l` checks are deferred to packaging hardening (Issue #35).
 - **Manual pre-submission smoke (`docker compose up --build`, no `.env`):**
-  1. `GET /api/v1/health` → `200`, non-root UID, writable `/data/trialforge.db` (WAL).
-  2. `find /app /data -iname '*organiser*' -o -iname '*traceability*'` → **0 lines**.
+  1. `GET /api/v1/health` → `200`, non-root UID, writable `/data/trialforge.db` (WAL), `dataset_present: true`.
+  2. `find /app /data \( -iname '*organiser*' -o -iname '*organizer*' -o -iname '*traceability*' -o -iname '*.zip' \)` (run as root) → **0 lines**.
   3. End-to-end `CARD-501`: inspect 8 artifacts + `DTA` 4-line card + lineage click-through → `V1→V2` diff → `R12` `ChangeRequest` → `Approve` + `audit_events` → download `.xlsx` bundle.
 
 ### D7.4 — Timeline & Hackathon Packaging
@@ -495,13 +493,19 @@ Strict CORS allow-list (same-origin prod, localhost dev).
 ## 8. Locked Team Decisions & Intentional Cuts (Ponytail)
 
 ### Locked Team Decisions (Confirmed 2026-12-25)
-1. **Raw PS-03 `.zip` in private git:** Keep `materials/ps03/*.zip` tracked in the **private** repo; block it strictly from Docker, runtime, and CI via `.dockerignore`, allow-list extractor, and anti-leak checks.
+1. **Raw PS-03 `.zip` in git:** Keep `materials/ps03/*.zip` tracked in git; block it from the final runtime image and runtime — allow it **only** into the throwaway `data-prep` Docker stage and `scripts/prepare_data.py` allow-list extractor (CI asserts zero forbidden files and zero `*.zip` in `/app` and `/data`).
 2. **`DTA` Open-Label blinding (`VER-08`):** Keep the Library template text verbatim and attach an explicit conflict warning for reviewer sign-off (do not auto-rewrite).
 3. **Human review approval scope:** Row-level `Approve` only, with computed artifact-level status rollup.
 4. **DTA Excel plain-language tab:** Include a `Reviewer_Summary` tab in the exported DTA `.xlsx` alongside the 8 verbatim Library sheets.
 5. **Untracked `.agents/` directory:** Deleted (repo kept clean before implementation PRs).
 
+### Locked Team Decisions (Updated 2026-12-30)
+6. **No `golden_cache/` / no `cached` mode:** TrialForge must run real AI work when `LLM_MODE=live` and deterministic Python when `LLM_MODE=off` — never replay pre-recorded AI outputs committed in git. Runtime caching (if used during a live session) stays ephemeral inside `/data/cache/` or memory.
+7. **`LLM_MODE` is strictly backend-controlled:** Configured via `LLM_MODE` env var / `.env` / `config/trialforge.yaml` (default `"off"` — quoted for YAML 1.1). The UI displays the active mode as a read-only badge and never escalates to `live`.
+8. **Render Free Tier + startup behavior:** Deploy on Render Free Tier with ephemeral `/data/` (resetting on sleep/restart/redeploy is acceptable). Sanitized `data/ps03/` (**30 allow-listed files:** 7 Library pairs, 7 protocol pairs, 2 Collation List examples + `manifest.json`) is baked read-only into the image via the throwaway `data-prep` Docker stage (`dataset_present: true`). On boot, TrialForge should only load Library files / register sample protocols — heavy study builds and LLM agents run **only** on explicit user action.
+
 ### Explicitly Cut / Deferred (Prevent Bloat)
+- **No** `golden_cache/` / committed LLM response replay cache.
 - **No** Neo4j, Qdrant/Chroma, Redis, Celery, LangGraph, CrewAI, AutoGen, `litellm`, or `defusedxml`.
 - **No** multi-version Library conflict resolution (all versioned rows are `1.0` today).
 - **No** `DTA Parties` sheet (Library README explicitly says none exists).

@@ -243,6 +243,7 @@ def _stream_and_verify(
             raise SecurityError(
                 f"SHA-256 mismatch for {info.filename}: expected {expected_sha}, got {actual_sha}"
             )
+        os.chmod(tmp_path, 0o644)
         os.replace(tmp_path, dest_path)
         return total, actual_sha
     except Exception:
@@ -256,6 +257,7 @@ def _write_json_atomic(path: Path, payload: dict[str, object]) -> None:
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(json.dumps(payload, indent=2) + "\n")
+        os.chmod(tmp_path, 0o644)
         os.replace(tmp_path, path)
     except Exception:
         tmp_path.unlink(missing_ok=True)
@@ -312,6 +314,10 @@ def prepare_data(zip_path: Path, output_dir: Path, *, max_member_bytes: int = MA
         "files": extracted,
     }
     _write_json_atomic(output_dir / "manifest.json", manifest)
+    os.chmod(output_dir, 0o755)
+    for child in output_dir.rglob("*"):
+        if child.is_dir() and not child.is_symlink():
+            os.chmod(child, 0o755)
     return manifest
 
 
