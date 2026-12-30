@@ -104,7 +104,7 @@ jobs:
         if: hashFiles('scripts/prepare_data.py') != ''
         run: |
           python scripts/prepare_data.py --out /tmp/ps03_ci
-          BAD_PREP="$(find /tmp/ps03_ci \( -iname '*organiser*' -o -iname '*organizer*' -o -iname '*traceability*' \))"
+          BAD_PREP="$(find /tmp/ps03_ci \( -iname '*organiser*' -o -iname '*organizer*' -o -iname '*traceability*' -o -iname '*.zip' \))"
           if [ -n "$BAD_PREP" ]; then
             echo "Forbidden entries found in prepared data:"
             echo "$BAD_PREP"
@@ -115,21 +115,72 @@ jobs:
         if: hashFiles('Dockerfile') != ''
         run: |
           docker build -t trialforge:ci .
-          BAD_FILES="$(docker run --rm --user 0 --entrypoint sh trialforge:ci -c "find /app /data \( -iname '*organiser*' -o -iname '*organizer*' -o -iname '*traceability*' \)")"
+          BAD_FILES="$(docker run --rm --user 0 --entrypoint sh trialforge:ci -c "find /app /data \( -iname '*organiser*' -o -iname '*organizer*' -o -iname '*traceability*' -o -iname '*.zip' \)")"
           if [ -n "$BAD_FILES" ]; then
             echo "Forbidden entries found in Docker image:"
             echo "$BAD_FILES"
             exit 1
           fi
           test "$(docker run --rm --entrypoint id trialforge:ci -u)" -ne 0
-          docker run -d --name tf-smoke -p 8000:8000 -e LLM_MODE=off trialforge:ci
-          trap 'docker logs tf-smoke || true; docker rm -f tf-smoke || true' EXIT
+          docker run --rm --entrypoint python trialforge:ci -c "
+          import json
+          from pathlib import Path
+          root = Path('/app/data/ps03')
+          all_files = [p for p in root.rglob('*') if p.is_file()]
+          assert len(all_files) == 31, len(all_files)
+          manifest = json.loads((root / 'manifest.json').read_text(encoding='utf-8'))
+          assert manifest['extracted_count'] == 30, manifest['extracted_count']
+          assert len(manifest['files']) == 30, len(manifest['files'])
+          for entry in manifest['files']:
+              with (root / entry['output_path']).open('rb') as f:
+                  assert len(f.read(1)) == 1, entry['output_path']
+          for target in (root / 'probe.tmp', root / 'library' / 'probe.tmp', root / 'manifest.json'):
+              try:
+                  target.open('ab').close()
+              except PermissionError:
+                  pass
+              else:
+                  raise AssertionError(f'appuser unexpectedly wrote to {target}')
+          try:
+              Path('/app/data').rename('/app/data.bak')
+          except PermissionError:
+              pass
+          else:
+              raise AssertionError('appuser unexpectedly renamed /app/data')
+          cache_probe = Path('/data/cache/.ci_probe')
+          cache_probe.write_text('ok', encoding='utf-8')
+          cache_probe.unlink()
+          "
+          cleanup() {
+            rc=$?
+            if [ "$rc" -ne 0 ]; then
+              docker inspect tf-smoke >/dev/null 2>&1 && docker logs tf-smoke || true
+              docker inspect tf-smoke-port >/dev/null 2>&1 && docker logs tf-smoke-port || true
+            fi
+            docker rm -f tf-smoke tf-smoke-port >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+          docker run -d --name tf-smoke -p 8000:8000 trialforge:ci
           for i in $(seq 1 20); do
-            if curl -sf http://127.0.0.1:8000/api/v1/health; then
-              echo ""
+            if BODY="$(curl -sf http://127.0.0.1:8000/api/v1/health)"; then
+              echo "$BODY"
+              python -c 'import json, sys; b = json.loads(sys.argv[1]); assert b["status"] == "ok" and b["db_ok"] is True and b["dataset_present"] is True and b["llm_mode"] == "off", b' "$BODY"
+              break
+            fi
+            if [ "$i" -eq 20 ]; then
+              echo "Default health check failed"
+              exit 1
+            fi
+            sleep 1
+          done
+          docker run -d --name tf-smoke-port -p 10000:10000 -e PORT=" 10000 " trialforge:ci
+          for i in $(seq 1 20); do
+            if BODY="$(curl -sf http://127.0.0.1:10000/api/v1/health)"; then
+              echo "$BODY"
+              python -c 'import json, sys; b = json.loads(sys.argv[1]); assert b["status"] == "ok" and b["db_ok"] is True and b["dataset_present"] is True and b["llm_mode"] == "off", b' "$BODY"
               exit 0
             fi
             sleep 1
           done
-          echo "Health check failed"
+          echo "PORT=' 10000 ' health check failed"
           exit 1

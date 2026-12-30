@@ -16,7 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 DEFAULT_CONFIG_PATH = REPO_ROOT / "config" / "trialforge.yaml"
 
-LLMMode = Literal["live", "cached", "off"]
+LLMMode = Literal["live", "off"]
 
 
 class PathsConfig(BaseModel):
@@ -27,7 +27,6 @@ class PathsConfig(BaseModel):
     protocols_dir: str
     collation_examples_dir: str
     db_path: str
-    golden_cache_dir: str
     runtime_cache_dir: str
 
 
@@ -150,7 +149,7 @@ class ModelProfile(BaseModel):
 class LLMConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    mode: LLMMode = "cached"
+    mode: LLMMode = "off"
     default_profile: str = "default"
     profiles: dict[str, ModelProfile]
 
@@ -198,7 +197,7 @@ class TrialForgeConfig(BaseModel):
         return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
     def cache_config_hash(self) -> str:
-        """Return a SHA-256 hash excluding runtime/env-only fields so golden_cache replays cleanly."""
+        """Return a SHA-256 hash excluding runtime/env-only fields for ephemeral `/data/cache/` keys."""
         data = self.model_dump(mode="json")
         data.pop("paths", None)
         data.pop("cors", None)

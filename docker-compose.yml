@@ -7,7 +7,7 @@ services:
       - trialforge-data:/data
     environment:
       TRIALFORGE_DB_PATH: /data/trialforge.db
-      LLM_MODE: ${LLM_MODE:-cached}
+      LLM_MODE: ${LLM_MODE:-off}
 
 volumes:
   trialforge-data:

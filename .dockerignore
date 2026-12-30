@@ -1,5 +1,9 @@
-# Raw challenge materials (especially PS-03 zip containing organiser-only file)
-materials/
+# Raw challenge materials — allow ONLY the PS-03 zip into the throwaway data-prep stage
+# (scripts/prepare_data.py extracts only the 30 allow-listed files into the final image).
+materials/*
+!materials/ps03
+materials/ps03/*
+!materials/ps03/NEST3-PS-03_AI-Powered_Study_Build_from_Digital_Protocol_to_CRF_and_SDTM_files.zip
 
 # Git & local workspace files
 .git/
@@ -11,6 +15,7 @@ materials/
 scratch/
 docs/
 tmp/
+data/
 
 # Secrets & local DB/runtime state
 **/.env

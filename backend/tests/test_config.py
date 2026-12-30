@@ -38,7 +38,8 @@ def test_default_config_loads_and_matches_verified_ps03_facts(tmp_path: Path) ->
     assert "radioligand" in cfg.ta_ranking.rlt_gate_keywords
     assert "radio" not in cfg.ta_ranking.rlt_gate_keywords
     assert "radiotherapy" not in cfg.ta_ranking.rlt_gate_keywords
-    assert cfg.llm.mode == "cached"
+    assert cfg.llm.mode == "off"
+    assert not hasattr(cfg.paths, "golden_cache_dir")
     assert cfg.llm.profiles["reasoning"].temperature is None
     assert cfg.agents.max_steps == 5
     assert cfg.agents.max_repair_attempts == 1
@@ -67,14 +68,14 @@ def test_ver08_blinding_regex_matches_expected_terms(tmp_path: Path) -> None:
 
 def test_env_and_dotenv_overrides(tmp_path: Path) -> None:
     dotenv = tmp_path / ".env"
-    dotenv.write_text("LLM_MODE=off\nTRIALFORGE_DB_PATH=/tmp/test.db\n", encoding="utf-8")
+    dotenv.write_text("LLM_MODE=live\nTRIALFORGE_DB_PATH=/tmp/test.db\n", encoding="utf-8")
 
     cfg = load_config(DEFAULT_CONFIG_PATH, env={}, dotenv_path=dotenv)
-    assert cfg.llm.mode == "off"
+    assert cfg.llm.mode == "live"
     assert cfg.paths.db_path == "/tmp/test.db"
 
-    cfg_env = load_config(DEFAULT_CONFIG_PATH, env={"LLM_MODE": "live"}, dotenv_path=dotenv)
-    assert cfg_env.llm.mode == "live"
+    cfg_env = load_config(DEFAULT_CONFIG_PATH, env={"LLM_MODE": "off"}, dotenv_path=dotenv)
+    assert cfg_env.llm.mode == "off"
 
 
 def test_blank_env_vars_and_data_dir_subpaths(tmp_path: Path) -> None:
@@ -142,6 +143,8 @@ def test_validation_guards(tmp_path: Path) -> None:
     with pytest.raises(ValidationError):
         load_config(DEFAULT_CONFIG_PATH, env={"LLM_MODE": "turbo"}, dotenv_path=_no_dotenv(tmp_path))
     with pytest.raises(ValidationError):
+        load_config(DEFAULT_CONFIG_PATH, env={"LLM_MODE": "cached"}, dotenv_path=_no_dotenv(tmp_path))
+    with pytest.raises(ValidationError):
         EntityThresholds(reuse=0.4, modify=0.6)
     with pytest.raises(ValidationError):
         MatchingWeights(lexical=0.0, structured=0.0, embedding=0.5)
@@ -161,6 +164,22 @@ def test_validation_guards(tmp_path: Path) -> None:
     null_yaml.write_text(yaml.safe_dump(null_raw), encoding="utf-8")
     with pytest.raises(ValidationError):
         load_config(null_yaml, env={}, dotenv_path=_no_dotenv(tmp_path))
+
+    legacy_yaml = tmp_path / "legacy_cache.yaml"
+    legacy_raw = yaml.safe_load(DEFAULT_CONFIG_PATH.read_text(encoding="utf-8"))
+    legacy_raw["paths"]["golden_cache_dir"] = "golden_cache"
+    legacy_yaml.write_text(yaml.safe_dump(legacy_raw), encoding="utf-8")
+    with pytest.raises(ValidationError):
+        load_config(legacy_yaml, env={}, dotenv_path=_no_dotenv(tmp_path))
+
+    # YAML 1.1 parses unquoted `off` as boolean False; must fail closed rather than silently accept.
+    bool_mode_yaml = tmp_path / "bool_mode.yaml"
+    bool_mode_yaml.write_text(
+        DEFAULT_CONFIG_PATH.read_text(encoding="utf-8").replace('mode: "off"', "mode: off"),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValidationError):
+        load_config(bool_mode_yaml, env={}, dotenv_path=_no_dotenv(tmp_path))
 
 
 def test_dmp_aliases_cover_real_library_when_present(tmp_path: Path) -> None:

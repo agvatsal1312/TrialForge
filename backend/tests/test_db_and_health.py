@@ -211,6 +211,40 @@ def test_health_endpoint_ok_and_503_without_creating_empty_db(
             assert body["llm_mode"] == "off"
             assert body["dataset_present"] is True
             assert len(body["config_hash"]) == 64
+
+            real_open = Path.open
+
+            def _deny_manifest(self: Path, *args: object, **kwargs: object):
+                if self == empty_data / "manifest.json":
+                    raise PermissionError("simulated 0600 root-owned manifest")
+                return real_open(self, *args, **kwargs)  # type: ignore[arg-type]
+
+            monkeypatch.setattr(Path, "open", _deny_manifest)
+            unreadable_resp = live_client.get("/api/v1/health")
+            assert unreadable_resp.status_code == 200
+            assert unreadable_resp.json()["dataset_present"] is False
+
+            real_is_file = Path.is_file
+
+            def _deny_manifest_stat(self: Path) -> bool:
+                if self == empty_data / "manifest.json":
+                    raise PermissionError("simulated 0000 parent dir")
+                return real_is_file(self)
+
+            monkeypatch.setattr(Path, "is_file", _deny_manifest_stat)
+            stat_err_resp = live_client.get("/api/v1/health")
+            assert stat_err_resp.status_code == 200
+            assert stat_err_resp.json()["dataset_present"] is False
+
+            def _deny_db_stat(self: Path) -> bool:
+                if self == missing_db:
+                    raise PermissionError("simulated 0000 db parent dir")
+                return real_is_file(self)
+
+            monkeypatch.setattr(Path, "is_file", _deny_db_stat)
+            db_err_resp = live_client.get("/api/v1/health")
+            assert db_err_resp.status_code == 503
+            assert db_err_resp.json()["db_ok"] is False
     finally:
         get_config.cache_clear()
 

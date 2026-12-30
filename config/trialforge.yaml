@@ -7,7 +7,6 @@ paths:
   protocols_dir: data/ps03/protocols
   collation_examples_dir: data/ps03/collation_examples
   db_path: /data/trialforge.db
-  golden_cache_dir: golden_cache
   runtime_cache_dir: /data/cache
 
 library_files:
@@ -179,8 +178,9 @@ uploads:
     - .docx
 
 llm:
-  # Override via LLM_MODE env var: live | cached | off
-  mode: cached
+  # Override via LLM_MODE env var: live | off (backend-controlled only)
+  # Quoted because YAML 1.1 parses bare `off` as boolean False.
+  mode: "off"
   default_profile: default
   profiles:
     default:
