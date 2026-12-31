@@ -12,7 +12,7 @@ import secrets
 import time
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import Any, Literal, TypeVar
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
@@ -21,7 +21,6 @@ from app.agents.llm import (
     LLMClient,
     LLMError,
     LLMMessage,
-    LLMResponse,
     OpenAICompatibleAdapter,
 )
 from app.config import TrialForgeConfig, get_config
@@ -29,7 +28,6 @@ from app.core.normalize.text import normalize_text, strip_html
 from app.db.database import _WRITE_LOCK, connect
 
 logger = logging.getLogger(__name__)
-OutputModel = TypeVar("OutputModel", bound=BaseModel)
 ToolFunction = Callable[..., Any]
 _TAG_CANDIDATE_RE = re.compile(r"<[^<>]*(?:>|$)", re.DOTALL)
 _CONTROL_SPACE_RE = re.compile(r"[\s\x00-\x20]+")
@@ -368,7 +366,7 @@ def run_agent(
     role: str,
     system_prompt: str,
     tools: Mapping[str, ToolFunction],
-    output_schema: type[OutputModel],
+    output_schema: type[BaseModel],
     *,
     client: LLMClient | None = None,
     config: TrialForgeConfig | None = None,
