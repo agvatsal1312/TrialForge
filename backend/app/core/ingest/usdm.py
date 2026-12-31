@@ -551,22 +551,29 @@ def parse_usdm_file(
     path = Path(json_path)
     assert_safe_path(path, base_dir=base_dir)
 
+    effective_base = base_dir.resolve() if base_dir is not None else Path.cwd().resolve()
+    target = (effective_base / path).resolve() if not path.is_absolute() else path.resolve()
+    assert_safe_path(target, base_dir=effective_base)
+
     allowed_exts = {e.lower() for e in cfg.uploads.allowed_extensions}
-    if path.suffix.lower() not in allowed_exts or path.suffix.lower() != ".json":
-        raise SecurityError(f"Unsupported USDM file extension {path.suffix!r}")
-    if not path.is_file():
-        raise FileNotFoundError(f"USDM JSON file not found: {path}")
+    for candidate in (path, target):
+        if candidate.suffix.lower() not in allowed_exts or candidate.suffix.lower() != ".json":
+            raise SecurityError(f"Unsupported USDM file extension {candidate.suffix!r}")
+    if not target.is_file():
+        raise FileNotFoundError(f"USDM JSON file not found: {path.name}")
     max_bytes = cfg.uploads.max_json_mb * _BYTES_PER_MB
-    if path.stat().st_size > max_bytes:
+    with target.open("rb") as fh:
+        raw = fh.read(max_bytes + 1)
+    if len(raw) > max_bytes:
         raise SecurityError(f"USDM JSON exceeds {cfg.uploads.max_json_mb} MB limit")
 
     try:
-        doc = json.loads(path.read_text(encoding="utf-8"))
+        doc = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
         raise ValueError(f"Invalid USDM JSON file {path.name}: {exc}") from exc
 
     if not isinstance(doc, dict):
-        raise ValueError(f"USDM JSON root must be an object: {path}")
+        raise ValueError(f"USDM JSON root must be an object: {path.name}")
     return parse_usdm_dict(doc, config=cfg, input_mode=input_mode)
 
 

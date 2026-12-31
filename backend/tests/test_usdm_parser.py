@@ -103,6 +103,69 @@ def test_parse_usdm_file_security_and_decode_guards(tmp_path: Path) -> None:
     with pytest.raises(SecurityError, match="MB limit"):
         parse_usdm_file(big, base_dir=tmp_path, config=cfg)
 
+    not_dict = tmp_path / "list.json"
+    not_dict.write_text("[]", encoding="utf-8")
+    with pytest.raises(ValueError, match="must be an object"):
+        parse_usdm_file(not_dict, base_dir=tmp_path, config=cfg)
+
+    bad_json = tmp_path / "broken.json"
+    bad_json.write_text("{not valid json", encoding="utf-8")
+    with pytest.raises(ValueError, match="Invalid USDM JSON"):
+        parse_usdm_file(bad_json, base_dir=tmp_path, config=cfg)
+
+
+def test_parse_usdm_file_relative_base_dir_and_cwd_isolation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = load_config(DEFAULT_CONFIG_PATH, env={}, dotenv_path=tmp_path / "none.env")
+    safe_dir = tmp_path / "safe"
+    cwd_dir = tmp_path / "cwd"
+    safe_dir.mkdir()
+    cwd_dir.mkdir()
+
+    minimal = {
+        "study": {
+            "name": "SAFE-BASE",
+            "versions": [
+                {
+                    "versionIdentifier": "1.0",
+                    "studyIdentifiers": [{"text": "SAFE-BASE"}],
+                    "studyDesigns": [{"encounters": [], "scheduleTimelines": [], "activities": []}],
+                }
+            ],
+        }
+    }
+    wrong = {
+        "study": {
+            "name": "WRONG-CWD",
+            "versions": [
+                {
+                    "versionIdentifier": "1.0",
+                    "studyIdentifiers": [{"text": "WRONG-CWD"}],
+                    "studyDesigns": [{"encounters": [], "scheduleTimelines": [], "activities": []}],
+                }
+            ],
+        }
+    }
+    (safe_dir / "study.json").write_text(json.dumps(minimal), encoding="utf-8")
+    (cwd_dir / "study.json").write_text(json.dumps(wrong), encoding="utf-8")
+
+    monkeypatch.chdir(cwd_dir)
+    parsed = parse_usdm_file("study.json", base_dir=safe_dir, config=cfg)
+    assert parsed.study_id == "SAFE-BASE"
+
+    # Relative symlink pointing outside CWD or to a forbidden file is blocked when platform supports symlinks.
+    link = cwd_dir / "link.json"
+    secret = tmp_path / "Organiser Only" / "secret.json"
+    secret.parent.mkdir()
+    secret.write_text("{}", encoding="utf-8")
+    try:
+        link.symlink_to(secret)
+    except OSError:
+        pytest.skip("Platform does not permit symlink creation")
+    with pytest.raises(SecurityError):
+        parse_usdm_file("link.json", base_dir=None, config=cfg)
+
 
 def test_parse_synthetic_regressions_and_persist(tmp_path: Path) -> None:
     cfg = load_config(DEFAULT_CONFIG_PATH, env={}, dotenv_path=tmp_path / "none.env")
