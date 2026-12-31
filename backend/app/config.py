@@ -13,6 +13,8 @@ from typing import Literal
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from app.core.normalize.text import fold_clinical_spelling_phrase, normalize_text
+
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 DEFAULT_CONFIG_PATH = REPO_ROOT / "config" / "trialforge.yaml"
 
@@ -110,6 +112,45 @@ class MatchingConfig(BaseModel):
 
     weights: MatchingWeights
     thresholds: ThresholdsConfig
+    bc_synonyms: dict[str, list[str]] = Field(default_factory=dict)
+
+    @field_validator("bc_synonyms")
+    @classmethod
+    def _no_duplicate_aliases_across_keys(cls, value: dict[str, list[str]]) -> dict[str, list[str]]:
+        def _norm_key(raw: str) -> str:
+            cleaned = re.sub(r"[^a-z0-9]+", " ", normalize_text(raw).lower()).strip()
+            return fold_clinical_spelling_phrase(cleaned)
+
+        owner: dict[str, str] = {}
+        for canon, aliases in value.items():
+            canon_norm = _norm_key(canon)
+            if not canon_norm:
+                raise ValueError(f"bc_synonyms canonical key cannot be blank: {canon!r}")
+            for variant in (canon_norm, canon_norm.replace(" ", "")):
+                if not variant:
+                    continue
+                prev = owner.get(variant)
+                if prev is not None and prev != canon_norm:
+                    raise ValueError(
+                        f"Duplicate bc_synonyms key {canon!r} collides with {prev!r}"
+                    )
+                owner[variant] = canon_norm
+            for alias in aliases:
+                alias_norm = _norm_key(alias)
+                if not alias_norm:
+                    raise ValueError(f"bc_synonyms alias for {canon!r} cannot be blank/punctuation-only: {alias!r}")
+                if alias_norm == canon_norm or alias_norm.replace(" ", "") == canon_norm.replace(" ", ""):
+                    raise ValueError(f"bc_synonyms self-alias {alias!r} is redundant for canonical key {canon!r}")
+                for variant in (alias_norm, alias_norm.replace(" ", "")):
+                    if not variant:
+                        continue
+                    prev = owner.get(variant)
+                    if prev is not None and prev != canon_norm:
+                        raise ValueError(
+                            f"Duplicate bc_synonyms alias {alias!r} mapped to both {prev!r} and {canon_norm!r}"
+                        )
+                    owner[variant] = canon_norm
+        return value
 
 
 class VerificationConfig(BaseModel):

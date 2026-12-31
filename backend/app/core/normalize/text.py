@@ -26,6 +26,39 @@ def normalize_text(text: str | None) -> str:
     return _MULTI_SPACE_RE.sub(" ", out).strip()
 
 
+# Minimal UK -> US clinical spelling harmonization shared by config validation and matching.
+_CLINICAL_SPELLING_MAP: dict[str, str] = {
+    "aetiology": "etiology",
+    "anaemia": "anemia",
+    "anaemic": "anemic",
+    "analogue": "analog",
+    "diarrhoea": "diarrhea",
+    "enrolment": "enrollment",
+    "haem": "heme",
+    "haematology": "hematology",
+    "haemoglobin": "hemoglobin",
+    "haemolysis": "hemolysis",
+    "haemorrhage": "hemorrhage",
+    "hospitalisation": "hospitalization",
+    "hypoglycaemia": "hypoglycemia",
+    "leukaemia": "leukemia",
+    "normalised": "normalized",
+    "oedema": "edema",
+    "oestradiol": "estradiol",
+    "optimised": "optimized",
+    "paediatric": "pediatric",
+    "randomisation": "randomization",
+    "randomised": "randomized",
+    "revascularisation": "revascularization",
+    "tumour": "tumor",
+}
+
+
+def fold_clinical_spelling_phrase(text: str) -> str:
+    """Fold common UK -> US clinical spellings token-by-token (source strings stay verbatim)."""
+    return " ".join(_CLINICAL_SPELLING_MAP.get(tok, tok) for tok in text.split() if tok)
+
+
 def strip_html(raw_html: str | None) -> str:
     """Strip HTML tags first, then unescape entities once so '&lt;' comparators are never eaten."""
     if not raw_html:
