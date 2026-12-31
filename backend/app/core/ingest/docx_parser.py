@@ -160,12 +160,23 @@ def parse_docx_file(
     cfg = config or get_config()
     path = Path(docx_path)
     assert_safe_path(path, base_dir=base_dir)
-    if not path.is_file():
-        raise FileNotFoundError(f"DOCX file not found: {path}")
+
+    effective_base = base_dir.resolve() if base_dir is not None else Path.cwd().resolve()
+    target = (effective_base / path).resolve() if not path.is_absolute() else path.resolve()
+    assert_safe_path(target, base_dir=effective_base)
+
+    allowed_exts = {e.lower() for e in cfg.uploads.allowed_extensions}
+    for candidate in (path, target):
+        if candidate.suffix.lower() not in allowed_exts or candidate.suffix.lower() != ".docx":
+            raise SecurityError(f"Unsupported DOCX file extension {candidate.suffix!r}")
+    if not target.is_file():
+        raise FileNotFoundError(f"DOCX file not found: {path.name}")
     max_bytes = cfg.uploads.max_docx_mb * _BYTES_PER_MB
-    if path.stat().st_size > max_bytes:
+    with target.open("rb") as fh:
+        raw = fh.read(max_bytes + 1)
+    if len(raw) > max_bytes:
         raise SecurityError(f"DOCX exceeds {cfg.uploads.max_docx_mb} MB limit")
-    return parse_docx_bytes(path.read_bytes(), filename=path.name, config=cfg)
+    return parse_docx_bytes(raw, filename=target.name, config=cfg)
 
 
 def persist_docx_sections(db_path: Path, study_id: str, version_id: str, parsed: ParsedDocx) -> int:

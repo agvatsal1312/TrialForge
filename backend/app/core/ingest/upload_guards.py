@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import posixpath
 import stat
 import xml.parsers.expat as expat
 import zipfile
@@ -14,6 +15,7 @@ from app.core.security import SecurityError, assert_safe_path, assert_safe_zip_m
 
 _BYTES_PER_MB = 1024 * 1024
 _CHUNK_SIZE = 65_536
+_BOMS = (b"\xef\xbb\xbf", b"\xff\xfe", b"\xfe\xff", b"\x00\x00\xfe\xff", b"\xff\xfe\x00\x00")
 _ALLOWED_MIME_TYPES: dict[str, set[str]] = {
     ".json": {"application/json", "text/json", "text/plain", "application/octet-stream"},
     ".docx": {
@@ -24,8 +26,8 @@ _ALLOWED_MIME_TYPES: dict[str, set[str]] = {
 }
 
 
-def _scan_xml_no_dtd(xml_bytes: bytes, member_name: str) -> None:
-    """Parse XML with stdlib expat to block DOCTYPE/ENTITY across UTF-8/UTF-16/UTF-32."""
+def _new_xml_dtd_guard(member_name: str) -> expat.XMLParserType:
+    """Create an incremental expat parser that blocks DOCTYPE/ENTITY (UTF-8/UTF-16; UTF-32 fails closed)."""
     parser = expat.ParserCreate()
 
     def _reject_doctype(*_args: object) -> None:
@@ -37,12 +39,17 @@ def _scan_xml_no_dtd(xml_bytes: bytes, member_name: str) -> None:
     parser.StartDoctypeDeclHandler = _reject_doctype
     parser.EntityDeclHandler = _reject_entity
     parser.UnparsedEntityDeclHandler = _reject_entity
-    try:
-        parser.Parse(xml_bytes, True)
-    except SecurityError:
-        raise
-    except (expat.ExpatError, ValueError) as exc:
-        raise SecurityError(f"Blocked invalid or unsupported XML in {member_name}: {exc}") from exc
+    return parser
+
+
+def _looks_like_xml(head: bytes) -> bool:
+    sample = head
+    for bom in _BOMS:
+        if sample.startswith(bom):
+            sample = sample[len(bom) :]
+            break
+    stripped = sample.lstrip(b" \t\r\n\x00")
+    return stripped.startswith(b"<")
 
 
 def validate_upload_metadata(
@@ -77,7 +84,7 @@ def validate_upload_metadata(
 
 
 def validate_docx_bytes(payload: bytes, *, config: TrialForgeConfig | None = None) -> None:
-    """Check DOCX zip hygiene, streaming decompression ratio, and reject XXE/DTD XML."""
+    """Check DOCX zip hygiene, streaming decompression ratio, and reject XXE/DTD XML incrementally."""
     cfg = config or get_config()
     max_entries = cfg.uploads.max_zip_entries
     max_ratio = cfg.uploads.max_zip_ratio
@@ -102,6 +109,8 @@ def validate_docx_bytes(payload: bytes, *, config: TrialForgeConfig | None = Non
         for info in infos:
             if not info.filename:
                 raise SecurityError("Blocked empty archive member name in DOCX")
+            if info.filename != info.filename.rstrip():
+                raise SecurityError(f"Blocked archive member with trailing whitespace in DOCX: {info.filename!r}")
             assert_safe_zip_member(info.filename)
 
             if info.flag_bits & 0x1:
@@ -114,16 +123,21 @@ def validate_docx_bytes(payload: bytes, *, config: TrialForgeConfig | None = Non
             if ftype and ftype not in (stat.S_IFREG, stat.S_IFDIR):
                 raise SecurityError(f"Blocked non-regular entry in DOCX: {info.filename}")
 
-            norm_name = info.filename.replace("\\", "/")
+            norm_name = posixpath.normpath(info.filename.replace("\\", "/")).lstrip("/").casefold()
+            if norm_name in ("", "."):
+                raise SecurityError(f"Blocked degenerate archive member name in DOCX: {info.filename!r}")
             if norm_name in seen_names:
                 raise SecurityError(f"Blocked duplicate archive member in DOCX: {info.filename}")
             seen_names.add(norm_name)
 
             if info.is_dir():
+                if info.file_size > 0 or info.compress_size > 0:
+                    raise SecurityError(f"Blocked non-empty directory entry in DOCX: {info.filename}")
                 continue
 
-            is_xml = info.filename.lower().endswith((".xml", ".rels"))
-            xml_chunks: list[bytes] = []
+            ext_is_xml = info.filename.lower().endswith((".xml", ".rels"))
+            parser: expat.XMLParserType | None = _new_xml_dtd_guard(info.filename) if ext_is_xml else None
+            first_chunk = True
             try:
                 with zf.open(info, "r") as stream:
                     while True:
@@ -135,12 +149,16 @@ def validate_docx_bytes(payload: bytes, *, config: TrialForgeConfig | None = Non
                             raise SecurityError(
                                 f"DOCX zip decompression ratio exceeds {max_ratio}x limit"
                             )
-                        if is_xml:
-                            xml_chunks.append(chunk)
+                        if first_chunk and parser is None and _looks_like_xml(chunk):
+                            parser = _new_xml_dtd_guard(info.filename)
+                        first_chunk = False
+                        if parser is not None:
+                            parser.Parse(chunk, False)
+                if parser is not None:
+                    parser.Parse(b"", True)
             except SecurityError:
                 raise
+            except (expat.ExpatError, ValueError) as exc:
+                raise SecurityError(f"Blocked invalid or unsupported XML in {info.filename}: {exc}") from exc
             except (zipfile.BadZipFile, zlib.error, RuntimeError, NotImplementedError, EOFError) as exc:
                 raise SecurityError(f"Corrupt or unreadable DOCX member {info.filename}: {exc}") from exc
-
-            if is_xml:
-                _scan_xml_no_dtd(b"".join(xml_chunks), info.filename)

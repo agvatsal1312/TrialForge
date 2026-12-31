@@ -136,6 +136,32 @@ def test_docx_zip_hygiene_and_corruption_guards(tmp_path: Path) -> None:
     with pytest.raises(SecurityError, match="Invalid DOCX package"):
         parse_docx_bytes(not_docx, filename="fake.docx", config=cfg)
 
+    for dup_pair in (
+        ("word/document.xml", "WORD/DOCUMENT.XML"),
+        ("word/document.xml", "word/./document.xml"),
+        ("word/document.xml", "word//document.xml"),
+    ):
+        var_buf = io.BytesIO()
+        with zipfile.ZipFile(var_buf, "w") as zf:
+            zf.writestr(dup_pair[0], b"<a/>")
+            zf.writestr(dup_pair[1], b"<b/>")
+        with pytest.raises(SecurityError, match="duplicate"):
+            validate_docx_bytes(var_buf.getvalue(), config=cfg)
+
+    trailing_buf = _make_zip_bytes({"word/document.xml ": b'<!DOCTYPE foo><a/>'})
+    with pytest.raises(SecurityError, match="trailing whitespace"):
+        validate_docx_bytes(trailing_buf, config=cfg)
+
+    disguised = _make_zip_bytes({"word/evil.bin": b'<?xml version="1.0"?><!DOCTYPE foo><a/>'})
+    with pytest.raises(SecurityError, match="DOCTYPE"):
+        validate_docx_bytes(disguised, config=cfg)
+
+    dir_bomb = io.BytesIO()
+    with zipfile.ZipFile(dir_bomb, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("word/bomb/", b"A" * 1024)
+    with pytest.raises(SecurityError, match="non-empty directory"):
+        validate_docx_bytes(dir_bomb.getvalue(), config=cfg)
+
 
 def test_parse_synthetic_docx_tables_footnotes_and_security(tmp_path: Path) -> None:
     cfg = load_config(DEFAULT_CONFIG_PATH, env={}, dotenv_path=tmp_path / "none.env")
@@ -168,6 +194,35 @@ def test_parse_synthetic_docx_tables_footnotes_and_security(tmp_path: Path) -> N
 
     count = persist_docx_sections(db_path, "SYN-1", "1.0", parsed)
     assert count == len(parsed.docx_sections)
+    conn = connect(db_path)
+    try:
+        stored = conn.execute(
+            "SELECT COUNT(*) FROM narrative_sections WHERE study_id='SYN-1' AND version_id='1.0' AND source='docx'"
+        ).fetchone()[0]
+    finally:
+        conn.close()
+    assert stored == count
+
+
+def test_parse_docx_file_relative_base_dir_isolation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = load_config(DEFAULT_CONFIG_PATH, env={}, dotenv_path=tmp_path / "none.env")
+    safe_dir = tmp_path / "safe"
+    cwd_dir = tmp_path / "cwd"
+    safe_dir.mkdir()
+    cwd_dir.mkdir()
+    (safe_dir / "doc.docx").write_bytes(_make_synthetic_docx_bytes())
+    (cwd_dir / "doc.docx").write_bytes(b"corrupt cwd decoy")
+
+    bad_ext = safe_dir / "notes.txt"
+    bad_ext.write_text("hi", encoding="utf-8")
+    with pytest.raises(SecurityError, match="extension"):
+        parse_docx_file("notes.txt", base_dir=safe_dir, config=cfg)
+
+    monkeypatch.chdir(cwd_dir)
+    parsed = parse_docx_file("doc.docx", base_dir=safe_dir, config=cfg)
+    assert "V2A W1" in parsed.docx_sections["1.3"]
 
 
 def test_parse_all_seven_ps03_docx_when_present(tmp_path: Path) -> None:
