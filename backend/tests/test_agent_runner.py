@@ -435,10 +435,16 @@ def test_tool_output_uses_one_outer_fence_and_preserves_comparators(tmp_path: Pa
             _response({"action": "final", "output": {"value": "ok"}}),
         ]
     )
+    rows = [{f"field_{column}": f"value_{row}_{column}" for column in range(6)} for row in range(10)]
     result = run_agent(
         "worker",
         "Read values.",
-        {"lookup": lambda: {"threshold": "eGFR < 20 and K+ >5.5", "rows": [{"field": "x"}] * 10}},
+        {
+            "lookup": lambda: {
+                "threshold": "eGFR < 20 and K+ >5.5",
+                "rows": rows,
+            }
+        },
         OutputSchema,
         client=client,
         config=cfg,
@@ -448,6 +454,7 @@ def test_tool_output_uses_one_outer_fence_and_preserves_comparators(tmp_path: Pa
     assert tool_prompt.count(f"<untrusted_data_{nonce}>") == 1
     assert tool_prompt.count(f"</untrusted_data_{nonce}>") == 1
     assert "eGFR < 20 and K+ >5.5" in tool_prompt
+    assert len(tool_prompt) < 4000
     assert result.status == "success"
 
 
