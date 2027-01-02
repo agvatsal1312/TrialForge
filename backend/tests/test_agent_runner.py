@@ -514,6 +514,28 @@ def test_run_input_hash_changes_when_untrusted_protocol_data_changes(tmp_path: P
     assert first.input_hash != second.input_hash
 
 
+def test_run_input_hash_keeps_query_text_separate_from_protocol_json(tmp_path: Path) -> None:
+    cfg = _config(tmp_path)
+    query_contains_protocol_json = run_agent(
+        "worker",
+        "Prompt.",
+        {},
+        OutputSchema,
+        config=cfg,
+        normalized_text='query\n{"section":"protocol text"}',
+    )
+    separate_protocol_data = run_agent(
+        "worker",
+        "Prompt.",
+        {},
+        OutputSchema,
+        config=cfg,
+        normalized_text="query",
+        untrusted_data={"section": "protocol text"},
+    )
+    assert query_contains_protocol_json.input_hash != separate_protocol_data.input_hash
+
+
 def test_adapter_omits_temperature_for_reasoning_and_bounds_timeout(tmp_path: Path) -> None:
     cfg = _config(tmp_path, mode="live")
     opener = FakeOpener(_http_body())

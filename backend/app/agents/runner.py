@@ -105,6 +105,7 @@ def compute_input_hash(
     entity_ids: Sequence[str] | None = None,
     change_request_json: str | Mapping[str, Any] | None = None,
     normalized_text: str | None = None,
+    untrusted_data: Any = None,
     config_hash: str,
 ) -> str:
     """Hash stable business inputs only; run IDs and timestamps are intentionally excluded."""
@@ -125,6 +126,7 @@ def compute_input_hash(
         "entity_ids": sorted(str(item) for item in (entity_ids or [])),
         "change_request_json": _canonical_value(change_request),
         "normalized_text": normalize_text(normalized_text),
+        "untrusted_data": _canonical_value(untrusted_data),
         "config_hash": config_hash,
     }
     encoded = json.dumps(business_keys, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
@@ -419,16 +421,6 @@ def run_agent(
     config_hash = cfg.cache_config_hash()
     run_id = secrets.token_hex(16)
     nonce = secrets.token_hex(16)
-    hash_text_parts = [normalized_text] if normalized_text is not None else []
-    if untrusted_data is not None:
-        hash_text_parts.append(
-            json.dumps(
-                _canonical_value(untrusted_data),
-                sort_keys=True,
-                separators=(",", ":"),
-                ensure_ascii=False,
-            )
-        )
     input_hash = compute_input_hash(
         role=role,
         prompt_version=prompt_version,
@@ -439,7 +431,8 @@ def run_agent(
         compare_study_id=compare_study_id,
         entity_ids=entity_ids,
         change_request_json=change_request_json,
-        normalized_text="\n".join(hash_text_parts),
+        normalized_text=normalized_text,
+        untrusted_data=untrusted_data,
         config_hash=config_hash,
     )
     start = clock()
