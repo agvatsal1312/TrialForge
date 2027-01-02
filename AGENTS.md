@@ -521,7 +521,15 @@ When resolving one of these, record the decision, rationale, alternatives consid
 ## 16. PR and collaboration workflow
 
 - **Do not commit directly to `main`.** All changes must be made on a feature/documentation branch and submitted through a pull request.
-- Keep PRs focused and explain the user/problem being addressed, implementation approach, testing/evidence, and any changes to scope or architecture.
+- **Keep PRs small, sliced, and reviewable.** Do not land sprawling 1,000+ line PRs that overwhelm human and AI reviewers.
+  - Before implementing a broad issue or feature, plan **2–5 small PR slices** (each with one clear responsibility), then build, review, and merge them iteratively.
+  - **Target:** ~200–450 changed lines of production code per PR (plus focused tests).
+  - **Automated CI gate (`.github/workflows/pr-size.yml` / `scripts/check_pr_size.py`):** Fails on pull requests to `main` when **non-test diff > 450 lines** or **total non-lockfile diff > 600 lines** (`additions + deletions`). Standard lockfiles are excluded. Rare unavoidable exceptions (e.g., migrations, generated assets, major docs) require an explicit `allow-large-pr` label applied deliberately by a reviewer.
+- **Hold a high engineering bar on every slice.**
+  - Design incrementally with clean module boundaries, explicit typed contracts (Pydantic/dataclasses), small cohesive functions, shallow nesting, and a single source of truth for shared rules/helpers.
+  - Handle errors explicitly (never silently swallow failures), avoid speculative abstractions or dead code, and never bundle unrelated refactors or formatting sweeps into a feature PR.
+  - Every behavioral PR must include focused unit and edge-case tests, pass lint (`ruff`), type checks (`mypy` where applicable), tests, and an independent adversarial review before merge.
+- Keep PR descriptions focused: explain the user/problem being addressed, slice scope, implementation approach, testing/evidence, and any changes to scope or architecture.
 - Update this file when changing a requirement interpretation, product boundary, data contract, architecture decision or workflow that other agents rely on.
 - Do not overwrite another contributor's work. Inspect the current branch and repository state before editing.
 - If a task conflicts with this guide, first determine whether the task is explicitly changing the product decision or whether it is an accidental scope divergence. Explain the conflict in the PR.
