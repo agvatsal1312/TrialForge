@@ -157,6 +157,42 @@ matching:
     edit_check:
       reuse: 0.82
       modify: 0.55
+  # Canonical test code -> protocol/library alias codes and abbreviations (ignores placeholder codes dynamically)
+  bc_synonyms:
+    CPEP:
+      - CPEPTIDE
+      - "C-peptide"
+    NTPROBNP:
+      - BNPPRONT
+      - "N-terminal pro-B-type natriuretic peptide"
+      - "N-terminal pro B-type natriuretic peptide"
+    TROPHS:
+      - TROPONT
+      - "High-sensitivity troponin"
+      - "High sensitivity troponin"
+      - "Troponin T (high-sensitivity)"
+    LDL:
+      - LDLC
+    HDL:
+      - HDLC
+    SODIUM:
+      - "NA"
+    LYM:
+      - LYMPH
+    UALB:
+      - MALB
+      - "Urine albumin"
+      - "Albumin (urine)"
+    UCREAT:
+      - "Urine creatinine"
+      - "Creatinine (urine)"
+    WBC:
+      - "White blood cell count"
+      - Leukocytes
+    BILI:
+      - "Total bilirubin"
+    EGFR:
+      - "Estimated glomerular filtration rate"
 
 verification:
   ver08_blinding_attributes:
