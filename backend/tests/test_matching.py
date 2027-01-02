@@ -131,7 +131,8 @@ def test_evaluate_candidate_ta_shared_global_boosted_and_cross_ta(tmp_path: Path
 
     assert evaluate_candidate_ta("Oncology", True, ta) == (False, False, 0)
     assert evaluate_candidate_ta(None, True, ta) == (False, False, 0)
-    assert evaluate_candidate_ta(None, False, ta) == (False, False, 0)
+    assert evaluate_candidate_ta(None, False, ta) == (False, True, 2)
+    assert evaluate_candidate_ta("   ", False, ta) == (False, True, 2)
     assert evaluate_candidate_ta("Global", False, ta) == (False, False, 0)
     assert evaluate_candidate_ta("Cardiometabolic", False, ta) == (True, False, 1)
     assert evaluate_candidate_ta("Immunology", False, ta) == (False, True, 2)
@@ -180,6 +181,13 @@ def test_weight_renormalization_and_embedding_guards(tmp_path: Path) -> None:
     assert r_err.embedding_score is None
     assert "embedding" not in r_err.active_weights
 
+    def _net_timeout(_a: str, _b: str) -> float:
+        raise TimeoutError("connection timed out")
+
+    r_timeout = matcher.match(q, ta, embedding_similarity=_net_timeout)
+    assert r_timeout.embedding_score is None
+    assert "embedding" not in r_timeout.active_weights
+
     r_nan = matcher.match(q, ta, embedding_similarity=lambda _a, _b: float("nan"))
     assert r_nan.embedding_score is None
     assert "embedding" not in r_nan.active_weights
@@ -209,19 +217,19 @@ def test_cross_ta_fallback_and_demoted_exact_method(tmp_path: Path) -> None:
     assert "not approval" in res.rationale
     assert res.review_status == "Needs review"
 
-    # Exact pre-pass hit with no deltas demoted to New by structured+embedding disagreement
+    # Exact pre-pass hit with NO deltas demoted to New by structured+embedding disagreement
     # must report match_method="hybrid" and needs_reconciler=True.
     bc_cand = LibraryCandidate(
         library_id="DEMOTE",
         label="Exact Name",
         library_level="Global",
-        proposed_test_code="XYZ",
+        data_source="edc",
     )
     q_demote = MatchQuery(
         query_id="QD",
         label="Exact Name",
         entity_type="dta_bc",
-        proposed_test_code="ABC",
+        data_source="external",
     )
     r_demote = HybridMatcher([bc_cand], config=cfg).match(
         q_demote,
@@ -231,6 +239,22 @@ def test_cross_ta_fallback_and_demoted_exact_method(tmp_path: Path) -> None:
     assert r_demote.classification == "New"
     assert r_demote.match_method == "hybrid"
     assert r_demote.needs_reconciler is True
+
+    # Differing non-placeholder proposed_test_code forces Reused with modification delta.
+    bc_code = LibraryCandidate(
+        library_id="BC-LB-GLUF",
+        label="Glucose",
+        library_level="Global",
+        proposed_test_code="GLUF",
+    )
+    r_code_delta = HybridMatcher([bc_code], config=cfg).match(
+        MatchQuery(query_id="BC-11", label="Glucose", entity_type="dta_bc", proposed_test_code="GLUC"),
+        resolve_ta_boost("Endocrinology / Metabolism", config=cfg),
+    )
+    assert r_code_delta.classification == "Reused with modification"
+    assert [(d.field, d.protocol_value, d.library_value) for d in r_code_delta.diff_from_library] == [
+        ("proposed_test_code", "GLUC", "GLUF")
+    ]
 
 
 def test_placeholder_code_ignored_in_label_keyword_code_and_cdash(tmp_path: Path) -> None:
@@ -244,9 +268,35 @@ def test_placeholder_code_ignored_in_label_keyword_code_and_cdash(tmp_path: Path
     assert canonicalize_test_code("GLUC", {"C17649"}, syn) == "GLUC"
     assert canonicalize_test_code("GLUF", {"C17649"}, syn) == "GLUF"
 
-    # "NA" in free text must NEVER expand to "sodium".
+    # "NA" in free text or non-applicable sentinels must NEVER map to "SODIUM".
     assert "sodium" not in normalize_tokens("not applicable (NA)")
+    for sentinel in (
+        "N/A",
+        "n/a",
+        "N.A.",
+        "N.A",
+        "N-A",
+        "N / A",
+        "N/ A",
+        "not applicable",
+        "None",
+        "null",
+        "nil",
+        "tbd",
+        "unknown",
+    ):
+        assert canonicalize_test_code(sentinel, {"C17649"}, syn) is None
+    # Punctuation-wrapped "NA" variants must NOT collapse to bare chemical symbol "SODIUM".
+    for wrapped_na in ("NA.", "NA/", "(NA)", "NA?", "-NA", "NA-"):
+        assert canonicalize_test_code(wrapped_na, {"C17649"}, syn) != "SODIUM"
     assert canonicalize_test_code("NA", {"C17649"}, syn) == "SODIUM"
+    assert canonicalize_test_code("na", {"C17649"}, syn) == "SODIUM"
+    # Punctuated 2-letter tokens must not space-compact into a 2-char chemical code collision in either direction.
+    ca_syn = build_synonym_lookup({"CALCIUM": ["CA"]})
+    assert canonicalize_test_code("C/A", {"C17649"}, ca_syn) == "C/A"
+    assert canonicalize_test_code("CA", {"C17649"}, ca_syn) == "CALCIUM"
+    rev_syn = build_synonym_lookup({"OTHER": ["C/A"]})
+    assert canonicalize_test_code("CA", {"C17649"}, rev_syn) == "CA"
 
     cand = LibraryCandidate(
         library_id="OTHER",
@@ -413,7 +463,7 @@ def test_bc_synonyms_specimen_conflict_and_deltas(tmp_path: Path) -> None:
         ("unit", "pg/mL", "ng/L")
     ]
 
-    # Urine creatinine must NOT short-circuit to serum BC-LB-CREAT; picks BC-LB-UCREAT with qualifier delta.
+    # Urine creatinine must NOT short-circuit to serum BC-LB-CREAT; picks BC-LB-UCREAT with deltas.
     r_ucreat = matcher.match(
         MatchQuery(
             query_id="BC-26",
@@ -429,6 +479,30 @@ def test_bc_synonyms_specimen_conflict_and_deltas(tmp_path: Path) -> None:
     assert r_ucreat.library_item_id == "BC-LB-UCREAT"
     assert r_ucreat.classification == "Reused with modification"
     assert [(d.field, d.protocol_value, d.library_value) for d in r_ucreat.diff_from_library] == [
+        ("specimen", "Urine (first morning void)", "Urine"),
+        ("proposed_test_code", "CREAT", "UCREAT"),
+    ]
+
+    # Same biological matrix with distinct qualifier keeps exact code/synonym hit (lexical_score=1.0)
+    # while detect_structural_deltas() still forces Reused with modification.
+    r_ucreat_exact = matcher.match(
+        MatchQuery(
+            query_id="BC-26-EX",
+            label="Creatinine (urine)",
+            entity_type="dta_bc",
+            proposed_test_code="UCREAT",
+            sdtm_domain="LB",
+            specimen="Urine (first morning void)",
+            unit="mg/dL",
+        ),
+        ta,
+    )
+    assert r_ucreat_exact.library_item_id == "BC-LB-UCREAT"
+    assert r_ucreat_exact.match_method == "exact"
+    assert "exact_test_code(UCREAT)" in r_ucreat_exact.top_candidates[0].exact_reasons
+    assert r_ucreat_exact.lexical_score == 1.0
+    assert r_ucreat_exact.classification == "Reused with modification"
+    assert [(d.field, d.protocol_value, d.library_value) for d in r_ucreat_exact.diff_from_library] == [
         ("specimen", "Urine (first morning void)", "Urine")
     ]
 
@@ -601,11 +675,123 @@ def test_ta_boost_ranking_only_and_zero_raw_guard(tmp_path: Path) -> None:
     af_margin = match_activities_to_forms(proto_margin, lib_margin, config=cfg, secondary_score_margin=0.05)
     assert set(af_margin.activities_to_forms["A1"]) == {"CM_F", "GL_F"}
 
-    # Clamped exact match: raw_score ties at 1.0, so Global beats boosted TA on tie-break.
+    # Clamped exact match: raw_score ties at 1.0 so applied ta_boost is clamped to 0.0 and Global wins tie-break.
     q_exact = MatchQuery(query_id="QE", label="Gamma Delta", entity_type="form")
     r_exact = HybridMatcher([c_glb, c_boost], config=cfg).rank_candidates(q_exact, ta)
     assert r_exact[0].library_id == "A_GLB"
-    assert r_exact[1].ta_boost == cfg.ta_ranking.soft_boost_weight
+    assert r_exact[1].ta_boost == 0.0
+
+    # Zero-lexical domain-only, metadata-only, and low-similarity embedding noise must NOT receive ta_boost.
+    c_dom_only = LibraryCandidate(
+        library_id="SMBG",
+        label="Self-monitoring blood glucose",
+        library_level="Cardiometabolic",
+        sdtm_domain="LB",
+    )
+    r_dom = HybridMatcher([c_dom_only], config=cfg).match(
+        MatchQuery(query_id="ACT-18", label="Local laboratory", entity_type="form", sdtm_domain="LB"),
+        ta,
+    )
+    assert r_dom.lexical_score == 0.0
+    assert r_dom.ta_boost == 0.0
+    assert r_dom.score == r_dom.raw_score
+
+    c_meta_only = LibraryCandidate(
+        library_id="BC-DEV-GLUCV",
+        label="Glucose coefficient of variation",
+        library_level="Cardiometabolic",
+        sdtm_domain="LB",
+        unit="%",
+    )
+    r_meta = HybridMatcher([c_meta_only], config=cfg).match(
+        MatchQuery(query_id="BC-10", label="Hemoglobin A1C", entity_type="dta_bc", sdtm_domain="LB", unit="%"),
+        ta,
+    )
+    assert r_meta.lexical_score == 0.0
+    assert r_meta.ta_boost == 0.0
+    assert r_meta.score == r_meta.raw_score
+
+    r_emb_noise = HybridMatcher([c_meta_only], config=cfg).match(
+        MatchQuery(query_id="BC-10-N", label="Hemoglobin A1C", entity_type="dta_bc", sdtm_domain="LB", unit="%"),
+        ta,
+        embedding_similarity=lambda _a, _b: 0.05,
+    )
+    assert r_emb_noise.lexical_score == 0.0
+    assert r_emb_noise.ta_boost == 0.0
+
+    # Raw-score threshold tier must prevent TA-boosted New from crossing T_MODIFY...
+    c_inv_glb = LibraryCandidate(
+        library_id="GLB_MOD", label="Alpha Beta Gamma", description="refglb", library_level="Global"
+    )
+    c_inv_cm = LibraryCandidate(
+        library_id="CM_NEW", label="Alpha Beta Gamma", description="refcm", library_level="Cardiometabolic"
+    )
+    q_inv = MatchQuery(query_id="QINV", label="Alpha Beta Delta", entity_type="dta_bc")
+
+    def _inv_emb(_q: str, c: str) -> float:
+        return 1.0 if "refglb" in c else 0.72
+
+    inv_ranked = HybridMatcher([c_inv_glb, c_inv_cm], config=cfg).rank_candidates(
+        q_inv, ta, embedding_similarity=_inv_emb
+    )
+    assert inv_ranked[0].library_id == "GLB_MOD"
+    assert inv_ranked[1].library_id == "CM_NEW"
+    assert inv_ranked[1].raw_score < cfg.matching.thresholds.dta_bc.modify <= inv_ranked[0].raw_score
+    assert inv_ranked[1].score > inv_ranked[0].score
+    inv_res = HybridMatcher([c_inv_glb, c_inv_cm], config=cfg).match(
+        q_inv, ta, embedding_similarity=_inv_emb
+    )
+    assert inv_res.classification == "Reused with modification"
+    assert inv_res.library_item_id == "GLB_MOD"
+
+    # ...WITHOUT letting a weaker Reused hybrid (deltas=[]) beat a higher-raw exact_label match with a delta.
+    c_exact_delta = LibraryCandidate(
+        library_id="EX_DELTA",
+        label="Serum Troponin",
+        library_level="Global",
+        sdtm_domain="LB",
+        specimen="Serum",
+        unit="ng/L",
+    )
+    c_weak_reused = LibraryCandidate(
+        library_id="HYB_OK",
+        label="Serum Troponin Assay",
+        library_level="Global",
+        sdtm_domain="LB",
+        specimen="Serum",
+        unit="pg/mL",
+    )
+    c_noise = [
+        LibraryCandidate(
+            library_id=f"NOISE_{i}",
+            label="Glucose Plasma Hemoglobin Potassium Creatinine Albumin Bilirubin",
+            library_level="Global",
+        )
+        for i in range(12)
+    ]
+    q_delta_rank = MatchQuery(
+        query_id="QDR",
+        label="Serum Troponin",
+        entity_type="dta_bc",
+        sdtm_domain="LB",
+        specimen="Serum",
+        unit="pg/mL",
+    )
+    dr_matcher = HybridMatcher([c_exact_delta, c_weak_reused, *c_noise], config=cfg)
+    dr_ranked = dr_matcher.rank_candidates(q_delta_rank, ta, embedding_similarity=lambda _q, _c: 1.0)
+    assert dr_ranked[0].library_id == "EX_DELTA"
+    assert dr_ranked[1].library_id == "HYB_OK"
+    assert dr_ranked[0].raw_score > dr_ranked[1].raw_score >= cfg.matching.thresholds.dta_bc.reuse
+    assert dr_ranked[1].deltas == []
+    dr_res = dr_matcher.match(q_delta_rank, ta, embedding_similarity=lambda _q, _c: 1.0)
+    assert dr_res.library_item_id == "EX_DELTA"
+    assert dr_res.classification == "Reused with modification"
+    assert [(d.field, d.protocol_value, d.library_value) for d in dr_res.diff_from_library] == [
+        ("unit", "pg/mL", "ng/L")
+    ]
+
+    with pytest.raises(ValueError, match="max_forms_per_activity"):
+        match_activities_to_forms(proto_margin, lib_margin, config=cfg, max_forms_per_activity=0)
 
 
 def test_match_quality_rank_and_sdtm_domain_only_resistance(tmp_path: Path) -> None:
@@ -837,6 +1023,7 @@ def test_mn_activity_to_form_and_dta_parent_level_normalization(
                 protocol_unit="mg/L",
             ),
             ParsedBiomedicalConcept(bc_id="BC-3", name="RECIST lesion", target_sdtm_domain="TR"),
+            ParsedBiomedicalConcept(bc_id="BC-ORPHAN", name="Orphan Concept"),
         ],
     )
 
@@ -851,6 +1038,13 @@ def test_mn_activity_to_form_and_dta_parent_level_normalization(
     assert bc_results["BC-2"].library_item_id == "BC-FREE-SHARED"
     assert bc_results["BC-2"].classification == "Reused"
     assert bc_results["BC-2"].cross_ta_warning is False
+    assert bc_results["BC-ORPHAN"].library_item_id == "BC-ORPHAN-DTA"
+    assert bc_results["BC-ORPHAN"].classification == "Reused"
+    assert bc_results["BC-ORPHAN"].cross_ta_warning is True
+    assert bc_results["BC-ORPHAN"].needs_reconciler is True
+    assert bc_results["BC-ORPHAN"].library_level == "Unknown"
+    assert "level=Unknown" in bc_results["BC-ORPHAN"].rationale
+    assert "library level 'Unknown'" in bc_results["BC-ORPHAN"].rationale
 
 
 def test_bm25_smooth_tf_monotonicity_duplicates_and_empty_edge_cases(tmp_path: Path) -> None:
@@ -916,12 +1110,19 @@ def test_real_ps03_matching_smoke(tmp_path: Path) -> None:
 
     assert len(by_study) == 7
 
+    for af, bcs in by_study.values():
+        for res in [*af.activity_results, *bcs.values()]:
+            for cand in res.top_candidates:
+                assert not (cand.lexical_score == 0.0 and cand.embedding_score is None and cand.ta_boost > 0.0)
+                assert not (cand.raw_score == 1.0 and cand.ta_boost > 0.0)
+
     brca_af, brca_bcs = by_study[("BRCA-304", "1.0")]
     assert brca_af.ta_boost.rlt_gated_in is False
     assert "Radioligand Therapies" not in brca_af.ta_boost.boosted_levels
     brca_acts = {r.query_id: r for r in brca_af.activity_results}
     assert brca_acts["ACT-01"].library_item_id == "IC"
     assert brca_acts["ACT-05"].library_item_id == "MH"
+    assert brca_acts["ACT-23"].top_candidates[0].library_id == "DOSIM"
     assert brca_bcs["BC-01"].raw_score == 0.0
     assert brca_bcs["BC-01"].ta_boost == 0.0
     assert brca_bcs["BC-01"].needs_reconciler is False
@@ -952,6 +1153,7 @@ def test_real_ps03_matching_smoke(tmp_path: Path) -> None:
     assert card_acts["ACT-01"].library_item_id == "IC"
     assert card_acts["ACT-03"].library_item_id == "RANDZ"
     assert card_acts["ACT-05"].library_item_id == "MH"
+    assert card_acts["ACT-27"].top_candidates[0].library_id == "PGAS"
     assert card_bcs["BC-13"].library_item_id == "BC-BMK-NTPROBNP"
     assert card_bcs["BC-13"].classification == "Reused with modification"
     assert card_bcs["BC-13"].cross_ta_warning is True
@@ -963,5 +1165,11 @@ def test_real_ps03_matching_smoke(tmp_path: Path) -> None:
 
     diab_af, diab_bcs = by_study[("DIAB-401", "1.0")]
     diab_acts = {r.query_id: r for r in diab_af.activity_results}
+    assert diab_acts["ACT-18"].top_candidates[0].library_id == "LOCL"
     assert diab_acts["ACT-28"].classification == "New"
+    assert diab_bcs["BC-11"].classification == "Reused with modification"
+    assert any(
+        (d.field, d.protocol_value, d.library_value) == ("proposed_test_code", "GLUC", "GLUF")
+        for d in diab_bcs["BC-11"].diff_from_library
+    )
     assert diab_bcs["BC-30"].library_item_id == "BC-LB-UCREAT"

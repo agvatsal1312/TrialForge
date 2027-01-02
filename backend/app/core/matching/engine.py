@@ -14,13 +14,13 @@ from app.config import EntityThresholds, TrialForgeConfig, get_config
 from app.core.ingest.usdm import ParsedProtocol
 from app.core.matching.scorer import (
     BM25Index,
+    _specimen_matrix,
     build_synonym_lookup,
     canonicalize_test_code,
     compute_structured_score,
     detect_structural_deltas,
     has_query_structured_features,
     normalize_for_match,
-    normalize_specimen_base,
     normalize_tokens,
     resolve_weights,
 )
@@ -38,6 +38,7 @@ EmbeddingSimilarityFn = Callable[[str, str], float]
 _BORDERLINE_BAND = 0.05
 _CLOSE_TIE_BAND = 0.03
 _MIN_KEYWORD_EXACT_LEN = 4
+_MIN_EMBEDDING_BOOST_EVIDENCE = 0.20
 _DEFAULT_LIBRARY_VERSION = "1.0"
 _LABEL_BM25_WEIGHT = 0.55
 _FULL_BM25_WEIGHT = 0.45
@@ -180,7 +181,7 @@ class _IndexedCandidate:
     norm_keywords: frozenset[str]
     canon_test_code: str | None
     canon_cdash: str | None
-    norm_specimen: str | None
+    specimen_matrix: str | None
 
 
 def _split_keywords(raw: str | None) -> list[str]:
@@ -226,13 +227,13 @@ def _safe_embedding_similarity(
 ) -> float | None:
     """Invoke optional live embedding similarity, clamping to ``[0.0, 1.0]``.
 
-    On callback exceptions (``ValueError``, ``TypeError``, ``RuntimeError``) or non-finite
-    outputs (``NaN``/``inf``), gracefully returns ``None`` so the scorer renormalizes active
-    weights without crashing or silently corrupting scores.
+    On callback exceptions (``ValueError``, ``TypeError``, ``RuntimeError``, ``OSError``)
+    or non-finite outputs (``NaN``/``inf``), gracefully returns ``None`` so the scorer
+    renormalizes active weights without crashing or silently corrupting scores.
     """
     try:
         raw = float(fn(query_text, candidate_text))
-    except (ValueError, TypeError, RuntimeError):
+    except (ValueError, TypeError, RuntimeError, OSError):
         return None
     if not math.isfinite(raw):
         return None
@@ -263,14 +264,16 @@ def _check_exact_match(
     q_label: str,
     q_code: str | None,
     q_cdash: str | None,
-    q_spec: str | None,
+    q_spec_matrix: str | None,
     placeholder_norms: set[str],
 ) -> list[str]:
     """Return exact pre-pass match reasons (empty when no exact hit).
 
     - Dynamically ignores ``placeholder_codes`` across label, keyword, test code, and CDASH checks.
-    - Suppresses ``exact_test_code`` / ``exact_cdash`` short-circuit when specimens conflict
-      (e.g. ``Creatinine (urine)`` must NOT short-circuit to serum ``BC-LB-CREAT``).
+    - Suppresses ``exact_test_code`` / ``exact_cdash`` short-circuit when biological specimen
+      matrices conflict (e.g. ``urine`` vs ``serum``); same-matrix qualifiers such as
+      ``Urine (first morning void)`` vs ``Urine`` keep the exact hit while
+      ``detect_structural_deltas()`` still forces ``Reused with modification``.
     """
     reasons: list[str] = []
 
@@ -288,7 +291,7 @@ def _check_exact_match(
     ):
         reasons.append("exact_label")
 
-    specimen_conflict = bool(q_spec and indexed.norm_specimen and q_spec != indexed.norm_specimen)
+    specimen_conflict = bool(q_spec_matrix and indexed.specimen_matrix and q_spec_matrix != indexed.specimen_matrix)
     if not specimen_conflict:
         if q_code and indexed.canon_test_code and q_code == indexed.canon_test_code:
             q_raw_norm = normalize_for_match(query.proposed_test_code)
@@ -325,6 +328,15 @@ def _classify_candidate(best: CandidateScore, thresholds: EntityThresholds) -> C
     return "New"
 
 
+def _raw_score_tier(cs: CandidateScore, thresholds: EntityThresholds) -> int:
+    """Order by boost-proof raw threshold band (never penalizing honest structural deltas)."""
+    if cs.raw_score >= thresholds.reuse:
+        return 0
+    if cs.raw_score >= thresholds.modify or (cs.match_method == "exact" and cs.deltas):
+        return 1
+    return 2
+
+
 def _format_rationale(
     *,
     best: CandidateScore | None,
@@ -340,6 +352,7 @@ def _format_rationale(
             base += f" Note: unmapped TA {ta_result.therapeutic_area!r}."
         return base + " Draft evidence only; subject to qualified human review."
 
+    level_label = best.library_level or ("Shared" if best.is_shared else "Unknown")
     parts: list[str] = []
     if classification == "New":
         parts.append(
@@ -354,7 +367,7 @@ def _format_rationale(
             f"exact pre-pass ({', '.join(best.exact_reasons)})" if best.match_method == "exact" else "hybrid scoring"
         )
         parts.append(
-            f"Matched {best.library_id!r} ({best.label!r}, level={best.library_level or 'Shared'}) "
+            f"Matched {best.library_id!r} ({best.label!r}, level={level_label}) "
             f"via {method_desc}: raw={best.raw_score:.3f} "
             f"(ranked={best.score:.3f}, lexical={best.lexical_score:.3f}, "
             f"structured={'n/a' if best.structured_score is None else f'{best.structured_score:.3f}'}, "
@@ -374,7 +387,7 @@ def _format_rationale(
 
     if best.cross_ta_warning and classification != "New":
         parts.append(
-            f"Cross-TA warning: library level {best.library_level!r} is outside boosted TA levels "
+            f"Cross-TA warning: library level {level_label!r} is outside boosted TA levels "
             f"{ta_result.boosted_levels or ['Global']}; human confirmation required."
         )
     if ta_result.unmapped_ta:
@@ -433,7 +446,7 @@ class HybridMatcher:
                     norm_keywords=kw_norms,
                     canon_test_code=canon_code,
                     canon_cdash=canon_cdash,
-                    norm_specimen=normalize_specimen_base(cand.specimen),
+                    specimen_matrix=_specimen_matrix(cand.specimen),
                 )
             )
             label_docs.append(normalize_tokens(cand.label))
@@ -453,10 +466,11 @@ class HybridMatcher:
         if not self._indexed:
             return []
 
+        thresholds = _thresholds_for(query.entity_type, self.cfg)
         q_label = normalize_for_match(query.label)
         q_code = canonicalize_test_code(query.proposed_test_code, self.placeholder_codes, self.synonym_lookup)
         q_cdash = canonicalize_test_code(query.cdash_variable, self.placeholder_codes, synonym_lookup=None)
-        q_spec = normalize_specimen_base(query.specimen)
+        q_spec_matrix = _specimen_matrix(query.specimen)
 
         q_text = _compose_text(
             query.label,
@@ -481,7 +495,7 @@ class HybridMatcher:
                 q_label,
                 q_code,
                 q_cdash,
-                q_spec,
+                q_spec_matrix,
                 self._placeholder_norms,
             )
             quality_rank = _match_quality_rank(exact_reasons)
@@ -518,14 +532,26 @@ class HybridMatcher:
             apply_boost, cross_ta_warning, tier_rank = evaluate_candidate_ta(
                 cand.library_level, cand.is_shared, ta_result
             )
-            # TA boost applies ONLY when there is non-zero evidence (raw_score > 0.0)
-            # and affects candidate ranking only (never classification).
-            ta_boost = ta_result.soft_boost_weight if (apply_boost and raw_score > 0.0) else 0.0
-            final_score = max(0.0, min(1.0, raw_score + ta_boost))
+            # TA boost applies ONLY when there is substantive content evidence
+            # (lexical/code/BM25 or live embedding match — never metadata-only overlap such
+            # as shared domain/unit/specimen) and affects within-tier ranking only.
+            has_content_evidence = lexical_score > 0.0 or (
+                embedding_score is not None and embedding_score >= _MIN_EMBEDDING_BOOST_EVIDENCE
+            )
+            requested_boost = (
+                ta_result.soft_boost_weight if (apply_boost and raw_score > 0.0 and has_content_evidence) else 0.0
+            )
+            final_score = max(0.0, min(1.0, raw_score + requested_boost))
+            applied_boost = final_score - raw_score
 
             deltas = [
                 StructuralDelta(field=f, protocol_value=pv, library_value=lv)
-                for f, pv, lv in detect_structural_deltas(query, cand)
+                for f, pv, lv in detect_structural_deltas(
+                    query,
+                    cand,
+                    self.placeholder_codes,
+                    self.synonym_lookup,
+                )
             ]
 
             scored.append(
@@ -540,7 +566,7 @@ class HybridMatcher:
                     lexical_score=_round6(lexical_score),
                     structured_score=_round6(structured_score) if structured_score is not None else None,
                     embedding_score=_round6(embedding_score) if embedding_score is not None else None,
-                    ta_boost=_round6(ta_boost),
+                    ta_boost=_round6(applied_boost),
                     active_weights={k: _round6(v) for k, v in active_weights.items()},
                     match_method=match_method,
                     match_quality_rank=quality_rank,
@@ -551,9 +577,12 @@ class HybridMatcher:
                 )
             )
 
-        # Deterministic tie-breaking: ranked score desc -> raw_score desc -> match specificity -> TA tier -> ID asc.
+        # Deterministic ordering: boost-proof raw threshold band first (so TA boost cannot
+        # cross classification thresholds without penalizing honest structural deltas),
+        # then ranked score desc -> raw_score desc -> match specificity -> TA tier -> ID asc.
         scored.sort(
             key=lambda cs: (
+                _raw_score_tier(cs, thresholds),
                 -round(cs.score, 12),
                 -round(cs.raw_score, 12),
                 cs.match_quality_rank,
@@ -650,7 +679,7 @@ class HybridMatcher:
             protocol_source_ids=source_ids,
             library_item_id=None if is_new else best.library_id,
             library_version=None if is_new else best.library_version,
-            library_level="Study" if is_new else (best.library_level or "Shared"),
+            library_level="Study" if is_new else (best.library_level or ("Shared" if best.is_shared else "Unknown")),
             classification=classification,
             score=best.score,
             raw_score=best.raw_score,
@@ -771,8 +800,9 @@ def extract_dta_bc_candidates(library: LibraryBundle) -> list[LibraryCandidate]:
         parent_dta_id: str | None = raw_dta_id or None
         dta_key = normalize_text(raw_dta_id).upper() if raw_dta_id else ""
 
-        if row.library_level is not None:
-            effective_level: str | None = row.library_level
+        row_level = normalize_text(row.library_level) or None
+        if row_level is not None:
+            effective_level: str | None = row_level
             is_shared = False
         elif dta_key:
             if dta_key in dta_type_levels:
@@ -828,6 +858,8 @@ def match_activities_to_forms(
     max_forms_per_activity: int = 6,
 ) -> ActivityFormMatchResult:
     """Match ``ParsedProtocol.activities`` against Library ``eCRF`` ``Forms`` (M:N)."""
+    if max_forms_per_activity < 1:
+        raise ValueError(f"max_forms_per_activity must be >= 1, got {max_forms_per_activity}")
     cfg = config or get_config()
     ta_result = resolve_ta_boost(
         protocol.therapeutic_area,

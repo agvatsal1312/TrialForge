@@ -111,13 +111,15 @@ def evaluate_candidate_ta(
 
     Returns ``(apply_boost, cross_ta_warning, tier_rank)`` where ``tier_rank`` orders
     deterministic tie-breaks: ``0`` = Global / unrestricted shared, ``1`` = boosted TA,
-    ``2`` = cross-TA.
+    ``2`` = cross-TA (including orphan non-shared rows with blank ``library_level``).
     """
     if is_shared:
         return (False, False, 0)
     level_clean = normalize_text(library_level)
-    if not level_clean or level_clean.lower() == "global":
+    if level_clean.lower() == "global":
         return (False, False, 0)
+    if not level_clean:
+        return (False, True, 2)
     boosted_lower = {lvl.lower() for lvl in ta_result.boosted_levels}
     if level_clean.lower() in boosted_lower:
         return (True, False, 1)

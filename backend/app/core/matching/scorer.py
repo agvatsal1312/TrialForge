@@ -85,16 +85,33 @@ class _HasMatchFields(Protocol):
     proposed_test_code: str | None
 
 
+_NON_APPLICABLE_CODES: frozenset[str] = frozenset(
+    {
+        "n/a",
+        "n.a.",
+        "n.a",
+        "n-a",
+        "n a",
+        "not applicable",
+        "none",
+        "null",
+        "nil",
+        "tbd",
+        "unknown",
+    }
+)
+
+
 @dataclass(frozen=True)
 class SynonymLookup:
-    """Bidirectional alias lookup built from ``config.matching.bc_synonyms``."""
+    """Normalized alias lookup built from ``config.matching.bc_synonyms``."""
 
     code_to_canonical: dict[str, str]
-    canonical_to_tokens: dict[str, frozenset[str]]
 
 
-def _fold_spelling_phrase(text: str) -> str:
-    return fold_clinical_spelling_phrase(text)
+def _should_store_compact(normalized_key: str, compact: str) -> bool:
+    """Avoid space-compacting short aliases like ``"n a"`` -> ``"na"`` that collide with chemical codes."""
+    return bool(compact) and (" " not in normalized_key or len(compact) > 2)
 
 
 def normalize_for_match(text: str | None) -> str:
@@ -124,9 +141,8 @@ def normalize_tokens(
 
 
 def build_synonym_lookup(bc_synonyms: dict[str, list[str]]) -> SynonymLookup:
-    """Compile config-driven ``bc_synonyms`` into normalized code & token lookup maps."""
+    """Compile config-driven ``bc_synonyms`` into normalized alias-to-canonical lookup maps."""
     code_to_canonical: dict[str, str] = {}
-    canonical_to_tokens: dict[str, frozenset[str]] = {}
 
     for raw_canon, aliases in bc_synonyms.items():
         canon_upper = normalize_text(raw_canon).upper()
@@ -134,20 +150,19 @@ def build_synonym_lookup(bc_synonyms: dict[str, list[str]]) -> SynonymLookup:
         if not canon_upper or not canon_key:
             continue
         code_to_canonical[canon_key] = canon_upper
-        code_to_canonical[canon_key.replace(" ", "")] = canon_upper
-        toks: set[str] = set(canon_key.split())
+        canon_compact = canon_key.replace(" ", "")
+        if _should_store_compact(canon_key, canon_compact):
+            code_to_canonical[canon_compact] = canon_upper
         for alias in aliases:
             alias_key = normalize_for_match(alias)
             if not alias_key:
                 continue
             code_to_canonical[alias_key] = canon_upper
             compact = alias_key.replace(" ", "")
-            if compact:
+            if _should_store_compact(alias_key, compact):
                 code_to_canonical[compact] = canon_upper
-            toks.update(alias_key.split())
-        canonical_to_tokens[canon_upper] = frozenset(toks)
 
-    return SynonymLookup(code_to_canonical=code_to_canonical, canonical_to_tokens=canonical_to_tokens)
+    return SynonymLookup(code_to_canonical=code_to_canonical)
 
 
 def canonicalize_test_code(
@@ -155,19 +170,30 @@ def canonicalize_test_code(
     placeholder_codes: set[str],
     synonym_lookup: SynonymLookup | None = None,
 ) -> str | None:
-    """Normalize a test/CDASH code, dropping dynamic placeholder codes (e.g. ``C17649``)."""
+    """Normalize a test/CDASH code, dropping dynamic placeholders and non-applicable sentinels."""
     if not code:
         return None
-    raw = normalize_text(code).upper()
-    if not raw or raw in placeholder_codes:
+    norm_raw = normalize_text(code)
+    if not norm_raw or norm_raw.lower() in _NON_APPLICABLE_CODES:
+        return None
+    raw = norm_raw.upper()
+    if raw in placeholder_codes:
+        return None
+    key = normalize_for_match(raw)
+    if not key or key in _NON_APPLICABLE_CODES:
         return None
     if synonym_lookup is not None:
-        key = normalize_for_match(raw)
         if key in synonym_lookup.code_to_canonical:
-            return synonym_lookup.code_to_canonical[key]
-        compact = key.replace(" ", "")
-        if compact in synonym_lookup.code_to_canonical:
-            return synonym_lookup.code_to_canonical[compact]
+            if len(key) > 2 or norm_raw.lower() == key:
+                return synonym_lookup.code_to_canonical[key]
+        else:
+            compact = key.replace(" ", "")
+            if (
+                compact != key
+                and _should_store_compact(key, compact)
+                and compact in synonym_lookup.code_to_canonical
+            ):
+                return synonym_lookup.code_to_canonical[compact]
     return raw
 
 
@@ -189,7 +215,7 @@ def normalize_specimen_base(specimen: str | None) -> str | None:
         inner = match.group(1)
         kept: list[str] = []
         for part in re.split(r"[,;]", inner):
-            cleaned = _fold_spelling_phrase(_MULTI_SPACE_RE.sub(" ", part).strip())
+            cleaned = fold_clinical_spelling_phrase(_MULTI_SPACE_RE.sub(" ", part).strip())
             if cleaned and cleaned not in _BENIGN_SPECIMEN_QUALIFIERS:
                 kept.append(cleaned)
         if not kept:
@@ -202,7 +228,7 @@ def normalize_specimen_base(specimen: str | None) -> str | None:
     collapsed = re.sub(r"\s+\)", ")", collapsed)
     if not collapsed:
         return None
-    return _fold_spelling_phrase(collapsed)
+    return fold_clinical_spelling_phrase(collapsed)
 
 
 def _specimen_matrix(specimen: str | None) -> str | None:
@@ -211,7 +237,7 @@ def _specimen_matrix(specimen: str | None) -> str | None:
         return None
     base = _PAREN_SEGMENT_RE.sub(" ", normalize_text(specimen).lower())
     collapsed = _MULTI_SPACE_RE.sub(" ", base).strip()
-    return _fold_spelling_phrase(collapsed) if collapsed else None
+    return fold_clinical_spelling_phrase(collapsed) if collapsed else None
 
 
 def normalize_unit_value(unit: str | None) -> str | None:
@@ -433,11 +459,14 @@ def compute_structured_score(
 def detect_structural_deltas(
     query: _HasMatchFields,
     candidate: _HasMatchFields,
+    placeholder_codes: set[str],
+    synonym_lookup: SynonymLookup | None = None,
 ) -> list[tuple[str, str | None, str | None]]:
     """Detect structured incompatibilities requiring ``Reused with modification``.
 
-    Checks ``specimen``, ``unit``, ``sdtm_domain``, and ``is_log`` whenever both sides
-    supply a value. Returns ``[(field, protocol_value, library_value), ...]``.
+    Checks ``specimen``, ``unit``, ``sdtm_domain``, ``is_log``, and canonicalized
+    ``proposed_test_code`` whenever both sides supply a non-placeholder value.
+    Returns ``[(field, protocol_value, library_value), ...]``.
     """
     deltas: list[tuple[str, str | None, str | None]] = []
 
@@ -458,5 +487,10 @@ def detect_structural_deltas(
 
     if query.is_log is not None and candidate.is_log is not None and query.is_log != candidate.is_log:
         deltas.append(("is_log", str(query.is_log), str(candidate.is_log)))
+
+    q_code = canonicalize_test_code(query.proposed_test_code, placeholder_codes, synonym_lookup)
+    c_code = canonicalize_test_code(candidate.proposed_test_code, placeholder_codes, synonym_lookup)
+    if q_code and c_code and q_code != c_code:
+        deltas.append(("proposed_test_code", query.proposed_test_code, candidate.proposed_test_code))
 
     return deltas

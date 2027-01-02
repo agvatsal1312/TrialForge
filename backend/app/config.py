@@ -121,14 +121,18 @@ class MatchingConfig(BaseModel):
             cleaned = re.sub(r"[^a-z0-9]+", " ", normalize_text(raw).lower()).strip()
             return fold_clinical_spelling_phrase(cleaned)
 
+        def _variants(key: str) -> tuple[str, ...]:
+            compact = key.replace(" ", "")
+            if compact and compact != key and (" " not in key or len(compact) > 2):
+                return (key, compact)
+            return (key,)
+
         owner: dict[str, str] = {}
         for canon, aliases in value.items():
             canon_norm = _norm_key(canon)
             if not canon_norm:
                 raise ValueError(f"bc_synonyms canonical key cannot be blank: {canon!r}")
-            for variant in (canon_norm, canon_norm.replace(" ", "")):
-                if not variant:
-                    continue
+            for variant in _variants(canon_norm):
                 prev = owner.get(variant)
                 if prev is not None and prev != canon_norm:
                     raise ValueError(
@@ -141,9 +145,7 @@ class MatchingConfig(BaseModel):
                     raise ValueError(f"bc_synonyms alias for {canon!r} cannot be blank/punctuation-only: {alias!r}")
                 if alias_norm == canon_norm or alias_norm.replace(" ", "") == canon_norm.replace(" ", ""):
                     raise ValueError(f"bc_synonyms self-alias {alias!r} is redundant for canonical key {canon!r}")
-                for variant in (alias_norm, alias_norm.replace(" ", "")):
-                    if not variant:
-                        continue
+                for variant in _variants(alias_norm):
                     prev = owner.get(variant)
                     if prev is not None and prev != canon_norm:
                         raise ValueError(
