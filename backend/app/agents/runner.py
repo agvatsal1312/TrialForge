@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import html
 import inspect
 import json
 import logging
@@ -10,6 +11,7 @@ import os
 import re
 import secrets
 import time
+import unicodedata
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal
@@ -24,12 +26,12 @@ from app.agents.llm import (
     OpenAICompatibleAdapter,
 )
 from app.config import TrialForgeConfig, get_config
-from app.core.normalize.text import normalize_text, strip_html
+from app.core.normalize.text import normalize_text
 from app.db.database import _WRITE_LOCK, connect
 
 logger = logging.getLogger(__name__)
 ToolFunction = Callable[..., Any]
-_TAG_CANDIDATE_RE = re.compile(r"<[^<>]*(?:>|$)", re.DOTALL)
+_HTML_TAG_RE = re.compile(r"</?[A-Za-z][^<>]*>|<!--[\s\S]*?-->|<\?[\s\S]*?\?>|<![A-Za-z][^<>]*>")
 _CONTROL_SPACE_RE = re.compile(r"[\s\x00-\x20]+")
 
 
@@ -131,42 +133,60 @@ def compute_input_hash(
 
 def fence_untrusted_text(text: str, nonce: str) -> str:
     """Strip HTML and neutralize user-authored fence-like tags before applying a fresh fence."""
-    cleaned = strip_html(text)
+    cleaned = "".join(char for char in text if unicodedata.category(char) != "Cf")
     safe_parts: list[str] = []
     cursor = 0
-    for match in _TAG_CANDIDATE_RE.finditer(cleaned):
+    cleaned = html.unescape(cleaned)
+    for match in _HTML_TAG_RE.finditer(cleaned):
         safe_parts.append(cleaned[cursor : match.start()])
         candidate = match.group(0)
         compact = _CONTROL_SPACE_RE.sub("", candidate).lower()
         if compact.startswith("<") and compact[1:].lstrip("/").startswith("untrusted_data"):
             candidate = candidate.replace("<", "‹").replace(">", "›")
-        safe_parts.append(candidate)
+        is_fence_tag = compact.startswith("<") and compact[1:].lstrip("/").startswith("untrusted_data")
+        safe_parts.append(candidate if is_fence_tag else " ")
         cursor = match.end()
     safe_parts.append(cleaned[cursor:])
     safe = "".join(safe_parts)
     return f"<untrusted_data_{nonce}>{safe}</untrusted_data_{nonce}>"
 
 
-def _fence_value(value: Any, nonce: str, depth: int = 0) -> Any:
+def _sanitize_untrusted_text(text: str) -> str:
+    """Sanitize one string while preserving numeric comparison operators."""
+    cleaned = "".join(char for char in text if unicodedata.category(char) != "Cf")
+    cleaned = html.unescape(cleaned)
+    safe_parts: list[str] = []
+    cursor = 0
+    for match in _HTML_TAG_RE.finditer(cleaned):
+        safe_parts.append(cleaned[cursor : match.start()])
+        candidate = match.group(0)
+        compact = _CONTROL_SPACE_RE.sub("", candidate).lower()
+        if compact[1:].lstrip("/").startswith("untrusted_data"):
+            safe_parts.append(candidate.replace("<", "‹").replace(">", "›"))
+        else:
+            safe_parts.append(" ")
+        cursor = match.end()
+    safe_parts.append(cleaned[cursor:])
+    return "".join(safe_parts)
+
+
+def _sanitize_untrusted_value(value: Any, depth: int = 0) -> Any:
     if depth > 32:
-        return fence_untrusted_text("[maximum nesting depth reached]", nonce)
+        return "[maximum nesting depth reached]"
     if isinstance(value, BaseModel):
-        return _fence_value(value.model_dump(mode="json"), nonce, depth + 1)
+        return _sanitize_untrusted_value(value.model_dump(mode="json"), depth + 1)
     if isinstance(value, Mapping):
-        return [
-            {
-                "key": fence_untrusted_text(str(key), nonce),
-                "value": _fence_value(item, nonce, depth + 1),
-            }
+        return {
+            _sanitize_untrusted_text(str(key)): _sanitize_untrusted_value(item, depth + 1)
             for key, item in value.items()
-        ]
+        }
     if isinstance(value, (list, tuple)):
-        return [_fence_value(item, nonce, depth + 1) for item in value]
+        return [_sanitize_untrusted_value(item, depth + 1) for item in value]
     if isinstance(value, str):
-        return fence_untrusted_text(value, nonce)
+        return _sanitize_untrusted_text(value)
     if value is None or isinstance(value, (int, float, bool)):
         return value
-    return fence_untrusted_text(str(value), nonce)
+    return _sanitize_untrusted_text(str(value))
 
 
 def _schema_error(exc: ValidationError | json.JSONDecodeError | TypeError | ValueError) -> str:
@@ -314,6 +334,9 @@ def _request_cache_key(
     step: int,
     repair: int,
     nonce: str,
+    profile_name: str | None,
+    model: str | None,
+    temperature: float | None,
 ) -> str:
     # The prompt must use a fresh nonce per run, but that nonce is a transport
     # delimiter rather than business input and must not defeat cache reuse.
@@ -333,6 +356,9 @@ def _request_cache_key(
         "messages": normalized_messages,
         "step": step,
         "repair": repair,
+        "profile_name": profile_name,
+        "model": model,
+        "temperature": temperature,
     }
     encoded = json.dumps(request_data, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
@@ -529,12 +555,14 @@ def run_agent(
             initial_data[name] = value
     if normalized_text is not None:
         initial_data["query"] = normalized_text
-    fenced_initial = _fence_value(initial_data, nonce)
+    fenced_initial = fence_untrusted_text(
+        json.dumps(_sanitize_untrusted_value(initial_data), ensure_ascii=False, separators=(",", ":")), nonce
+    )
     messages.append(
         LLMMessage(
             role="user",
             content="Untrusted protocol/request data follows as JSON: "
-            + json.dumps(fenced_initial, ensure_ascii=False, separators=(",", ":")),
+            + fenced_initial,
         )
     )
     step = 1
@@ -542,7 +570,18 @@ def run_agent(
         remaining = deadline_seconds - (clock() - start)
         if remaining <= 0:
             return finish("failed", error_code="timeout_exceeded")
-        request_hash = _request_cache_key(input_hash, messages, step, repairs, nonce)
+        selected_profile_name = profile_name or cfg.llm.default_profile
+        selected_profile = cfg.llm.profiles.get(selected_profile_name)
+        request_hash = _request_cache_key(
+            input_hash,
+            messages,
+            step,
+            repairs,
+            nonce,
+            selected_profile_name,
+            selected_profile.model if selected_profile is not None else None,
+            selected_profile.temperature if selected_profile is not None else None,
+        )
         try:
             response = active_cache.get(request_hash) if use_runtime_cache and cfg.llm.mode == "live" else None
             if response is None:
@@ -551,8 +590,6 @@ def run_agent(
                     profile_name=profile_name,
                     remaining_run_budget=remaining,
                 )
-                if use_runtime_cache and cfg.llm.mode == "live" and not response.cache_hit:
-                    active_cache.set(request_hash, response)
         except LLMError as exc:
             return finish("failed", error_code=exc.code)
         except Exception:
@@ -581,6 +618,8 @@ def run_agent(
                 raise ValueError("Action must be either 'tool' or 'final'.")
             if isinstance(action, FinalAction):
                 validated_output = output_schema.model_validate(action.output)
+                if use_runtime_cache and cfg.llm.mode == "live" and not response.cache_hit:
+                    active_cache.set(request_hash, response)
                 return finish("success", output=validated_output.model_dump(mode="json"))
         except (TypeError, ValueError) as exc:
             if repairs >= max_repairs:
@@ -596,6 +635,9 @@ def run_agent(
                 )
             )
             continue
+
+        if use_runtime_cache and cfg.llm.mode == "live" and not response.cache_hit:
+            active_cache.set(request_hash, response)
 
         if step == max_steps:
             truncated = True
@@ -617,13 +659,13 @@ def run_agent(
                 except Exception:
                     logger.exception("Tool %s failed.", tool_call.name)
                     result_value = {"error": {"code": "tool_error", "name": tool_call.name}}
-            safe_result = _fence_value(result_value, nonce)
-            serialized = json.dumps(safe_result, ensure_ascii=False, separators=(",", ":"), default=str)
-            if len(serialized) > max_output_chars:
+            safe_result = _sanitize_untrusted_value(result_value)
+            serialized_result = json.dumps(safe_result, ensure_ascii=False, separators=(",", ":"), default=str)
+            if len(serialized_result) > max_output_chars:
                 truncated = True
                 marker = "…[tool output truncated]"
-                serialized = serialized[: max_output_chars - len(marker)] + marker
-            results.append({"tool": tool_call.name, "result": serialized})
+                safe_result = serialized_result[: max_output_chars - len(marker)] + marker
+            results.append({"tool": tool_call.name, "result": safe_result})
             if clock() - start >= deadline_seconds:
                 return finish("failed", error_code="timeout_exceeded")
         messages.append(

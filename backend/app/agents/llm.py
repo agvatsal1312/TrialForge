@@ -183,15 +183,22 @@ class OpenAICompatibleAdapter:
             payload = json.loads(raw)
             choice = payload["choices"][0]
             content = choice["message"]["content"]
-            usage = payload.get("usage") or {}
+            usage = payload.get("usage", {})
             if not isinstance(content, str):
                 raise TypeError("content is not text")
+            if not isinstance(usage, dict):
+                raise TypeError("usage is not an object")
             tokens_in = usage.get("prompt_tokens", 0)
             tokens_out = usage.get("completion_tokens", 0)
-            if not isinstance(tokens_in, int) or tokens_in < 0:
-                tokens_in = 0
-            if not isinstance(tokens_out, int) or tokens_out < 0:
-                tokens_out = 0
+            if (
+                isinstance(tokens_in, bool)
+                or not isinstance(tokens_in, int)
+                or tokens_in < 0
+                or isinstance(tokens_out, bool)
+                or not isinstance(tokens_out, int)
+                or tokens_out < 0
+            ):
+                raise TypeError("usage token counts are invalid")
             model = payload.get("model")
             if not isinstance(model, str) or not model:
                 model = profile.model

@@ -385,6 +385,18 @@ def test_prompt_injection_fence_strips_html_and_neutralizes_tag_variants(tmp_pat
     assert "b" * 32 != "a" * 32
 
 
+def test_prompt_fence_preserves_clinical_comparators_and_removes_encoded_markup() -> None:
+    fenced = fence_untrusted_text(
+        "eGFR < 20 mL/min and K+ >5.5 mmol/L; <script>bad()</script>; &lt;img src=x onerror=1&gt;; \u200b",
+        "c" * 32,
+    )
+    assert "eGFR < 20 mL/min" in fenced
+    assert "K+ >5.5 mmol/L" in fenced
+    assert "script" not in fenced
+    assert "img" not in fenced
+    assert "\u200b" not in fenced
+
+
 def test_run_uses_fresh_nonce_and_fences_initial_and_tool_outputs(tmp_path: Path) -> None:
     cfg = _config(tmp_path, mode="live")
     client = FakeClient(
@@ -413,6 +425,30 @@ def test_run_uses_fresh_nonce_and_fences_initial_and_tool_outputs(tmp_path: Path
     assert "</untrusted_data_bad>" not in first_prompt
     assert "<b>" not in tool_prompt
     assert first.status == second.status == "success"
+
+
+def test_tool_output_uses_one_outer_fence_and_preserves_comparators(tmp_path: Path) -> None:
+    cfg = _config(tmp_path, mode="live")
+    client = FakeClient(
+        [
+            _response({"action": "tool", "calls": [{"name": "lookup", "args": {}}]}),
+            _response({"action": "final", "output": {"value": "ok"}}),
+        ]
+    )
+    result = run_agent(
+        "worker",
+        "Read values.",
+        {"lookup": lambda: {"threshold": "eGFR < 20 and K+ >5.5", "rows": [{"field": "x"}] * 10}},
+        OutputSchema,
+        client=client,
+        config=cfg,
+    )
+    tool_prompt = client.calls[1][0][-1].content
+    nonce = re.search(r"untrusted_data_([0-9a-f]{32})", tool_prompt).group(1)
+    assert tool_prompt.count(f"<untrusted_data_{nonce}>") == 1
+    assert tool_prompt.count(f"</untrusted_data_{nonce}>") == 1
+    assert "eGFR < 20 and K+ >5.5" in tool_prompt
+    assert result.status == "success"
 
 
 def test_unknown_tool_is_returned_as_structured_result(tmp_path: Path) -> None:
@@ -569,6 +605,32 @@ def test_adapter_maps_invalid_utf8_and_network_failures(tmp_path: Path) -> None:
     assert "secret-token" not in str(caught.value)
 
 
+@pytest.mark.parametrize(
+    "usage",
+    [
+        [],
+        "not-an-object",
+        {"prompt_tokens": True, "completion_tokens": 1},
+        {"prompt_tokens": 1, "completion_tokens": False},
+    ],
+)
+def test_adapter_rejects_malformed_usage_metadata(tmp_path: Path, usage: Any) -> None:
+    cfg = _config(tmp_path, mode="live")
+    payload = {
+        "model": "provider-model",
+        "choices": [{"message": {"content": '{"action":"final","output":{"value":"ok"}}'}}],
+        "usage": usage,
+    }
+    adapter = OpenAICompatibleAdapter(
+        cfg,
+        opener=FakeOpener(json.dumps(payload).encode("utf-8")),
+        environ={"LLM_API_KEY": "secret-token"},
+    )
+    with pytest.raises(LLMError) as caught:
+        adapter.complete([LLMMessage(role="user", content="x")])
+    assert caught.value.code == "malformed_response"
+
+
 def test_runtime_cache_hit_miss_bad_key_and_corrupt_entry(tmp_path: Path) -> None:
     cache = EphemeralRuntimeCache(tmp_path / "cache")
     key = "a" * 64
@@ -635,3 +697,47 @@ def test_runtime_cache_is_opt_in_and_nonce_independent_between_runs(tmp_path: Pa
     assert first.status == second.status == "success"
     assert len(client.calls) == 1
     assert second.tokens_in == 0 and second.tokens_out == 0
+
+
+def test_runtime_cache_separates_profiles(tmp_path: Path) -> None:
+    cfg = _config(tmp_path, mode="live")
+    cache = EphemeralRuntimeCache(tmp_path / "profile-cache")
+    client = FakeClient(
+        [
+            _response({"action": "final", "output": {"value": "default"}}),
+            _response({"action": "final", "output": {"value": "reasoning"}}),
+        ]
+    )
+    default = run_agent(
+        "worker", "Same request.", {}, OutputSchema, client=client, config=cfg,
+        profile_name="default", use_runtime_cache=True, runtime_cache=cache,
+    )
+    reasoning = run_agent(
+        "worker", "Same request.", {}, OutputSchema, client=client, config=cfg,
+        profile_name="reasoning", use_runtime_cache=True, runtime_cache=cache,
+    )
+    assert default.output == {"value": "default"}
+    assert reasoning.output == {"value": "reasoning"}
+    assert len(client.calls) == 2
+
+
+def test_runtime_cache_does_not_store_invalid_model_responses(tmp_path: Path) -> None:
+    cfg = _agent_cfg(_config(tmp_path, mode="live"), max_repair_attempts=0)
+    cache = EphemeralRuntimeCache(tmp_path / "invalid-cache")
+    client = FakeClient(
+        [
+            _response("not-json"),
+            _response({"action": "final", "output": {"value": "valid"}}),
+        ]
+    )
+    first = run_agent(
+        "worker", "Same request.", {}, OutputSchema, client=client, config=cfg,
+        use_runtime_cache=True, runtime_cache=cache,
+    )
+    second = run_agent(
+        "worker", "Same request.", {}, OutputSchema, client=client, config=cfg,
+        use_runtime_cache=True, runtime_cache=cache,
+    )
+    assert first.error_code == "schema_validation_failed"
+    assert second.status == "success"
+    assert len(client.calls) == 2
